@@ -5,8 +5,10 @@ import Core.Core
 import Core.Directory
 import Core.Env
 import Core.Metadata
+import Core.Name.Namespace
 import Core.Options
 import Data.List
+import Data.SortedMap
 import Data.String
 import Data.String.Parser
 import Data.URI
@@ -58,6 +60,31 @@ mkLocation (MkFC f s e) = mkLocation' f s e
 mkLocation (MkVirtualFC f s e) = mkLocation' f s e
 mkLocation _ = pure Nothing
 
+gotoImportDefinition : Ref Ctxt Defs
+                    => Ref MD Metadata
+                    => Ref LSPConf LSPConfiguration
+                    => DocumentURI -> (line : Int) -> (col : Int) -> Core (Maybe Location)
+gotoImportDefinition uri line col = do
+  Just content <- gets LSPConf (map snd . lookup uri . virtualDocuments)
+    | Nothing => do logD GotoDefinition "No virtual document for \{show uri}"
+                    pure Nothing
+  let (_, rest) = splitAt (cast line) (lines content)
+  let Just importLine = Data.List.head' rest
+    | Nothing => pure Nothing
+  -- Parse the module name out of the import line so goto works from anywhere
+  -- on the line (import keyword, whitespace, or the module name itself).
+  -- Handles: import Foo.Bar, import public Foo.Bar, import Foo.Bar as F
+  let ws = words importLine
+  let Just modStr = case ws of
+        ("import" :: "public" :: mn :: _) => Just mn
+        ("import" :: mn :: _)             => Just mn
+        _                                 => Nothing
+    | Nothing => do logD GotoDefinition "Not an import line: \{importLine}"
+                    pure Nothing
+  let modIdent = nsAsModuleIdent (mkNamespace modStr)
+  logI GotoDefinition "Resolving import module \{modStr}"
+  mkLocation' (PhysicalIdrSrc modIdent) (0, 0) (0, 0)
+
 export
 gotoDefinition : Ref Ctxt Defs
               => Ref MD Metadata
@@ -78,7 +105,9 @@ gotoDefinition params = do
 
   nameLocs <- gets MD nameLocMap
   let Just (_, name) = findPointInTreeLoc (line, col) nameLocs
-    | Nothing => logD GotoDefinition "No name found at \{show line}:\{show col}}" >> pure Nothing
+    | Nothing => do
+        logD GotoDefinition "No name in nameLocMap at \{show line}:\{show col}, trying import resolution"
+        gotoImportDefinition params.textDocument.uri line col
   logI GotoDefinition "Found name \{show name}"
 
   Nothing <- findTypeAt $ anyWithName name $ within (line, col)
