@@ -46,6 +46,9 @@ import Language.LSP.Completion.Info
 import Language.LSP.Definition
 import Language.LSP.DocumentHighlight
 import Language.LSP.DocumentSymbol
+import Language.LSP.FoldingRange
+import Language.LSP.InlayHint
+import Language.LSP.WorkspaceSymbol
 import Language.LSP.Message
 import Language.LSP.Metavars
 import Language.LSP.References
@@ -504,6 +507,24 @@ handleRequest TextDocumentDocumentSymbol params = whenActiveRequest $ \conf => d
     documentSymbolData <- documentSymbol params
     pure $ pure $ make documentSymbolData
 
+handleRequest TextDocumentFoldingRange params = whenActiveRequest $ \conf => do
+  logI Channel "Received foldingRange request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => do logW FoldingRange "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
+                 pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    ranges <- foldingRanges params
+    pure $ pure $ make ranges
+
+handleRequest TextDocumentInlayHint params = whenActiveRequest $ \conf => do
+  logI Channel "Received inlayHint request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => do logW InlayHints "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
+                 pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    hints <- inlayHint params
+    pure $ pure $ make hints
+
 handleRequest TextDocumentCodeLens params = whenActiveRequest $ \conf => do
   -- TODO: still unimplemented, but send empty message to avoid errors
   -- in clients since it's a common request
@@ -570,6 +591,11 @@ handleRequest WorkspaceExecuteCommand (MkExecuteCommandParams _ "browseNamespace
     | Nothing => pure $ Left (invalidParams "Expected String")
   names <- browseNamespaceCmd params
   pure $ Right (toJSON names)
+handleRequest WorkspaceSymbol params = whenActiveRequest $ \conf => do
+  logI Channel "Received workspaceSymbol request for \{show params.query}"
+  symbols <- workspaceSymbol params
+  pure $ pure $ make symbols
+
 handleRequest method params = whenActiveRequest $ \conf => do
     logW Channel $ "Received a not supported \{show (toJSON method)} request"
     pure $ Left methodNotFound
