@@ -130,7 +130,7 @@ serverCapabilities = MkServerCapabilities
   , declarationProvider              = Just $ make False
   , typeDefinitionProvider           = Just $ make False
   , implementationProvider           = Just $ make False
-  , referencesProvider               = Just $ make False
+  , referencesProvider               = Just $ make True
   , documentHighlightProvider        = Just $ make True
   , documentSymbolProvider           = Just $ make documentSymbolOptions
   , codeActionProvider               = Just $ make codeActionOptions
@@ -140,7 +140,7 @@ serverCapabilities = MkServerCapabilities
   , documentFormattingProvider       = Just $ make False
   , documentRangeFormattingProvider  = Just $ make False
   , documentOnTypeFormattingProvider = Nothing
-  , renameProvider                   = Just $ make False
+  , renameProvider                   = Just $ make $ MkRenameOptions { workDoneProgress = Nothing, prepareProvider = Just True }
   , foldingRangeProvider             = Just $ make False
   , executeCommandProvider           = Just executeCommandOptions
   , selectionRangeProvider           = Just $ make False

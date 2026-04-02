@@ -48,6 +48,8 @@ import Language.LSP.DocumentHighlight
 import Language.LSP.DocumentSymbol
 import Language.LSP.Message
 import Language.LSP.Metavars
+import Language.LSP.References
+import Language.LSP.Rename
 import Language.LSP.SignatureHelp
 import Language.LSP.VirtualDocument
 import Language.LSP.Utils
@@ -408,6 +410,34 @@ handleRequest TextDocumentDocumentHighlight params = whenActiveRequest $ \conf =
   withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
     highlights <- documentHighlights params
     pure $ pure $ make highlights
+
+handleRequest TextDocumentReferences params = whenActiveRequest $ \conf => do
+  logI Channel "Received findReferences request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => do logW FindReferences "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
+                 pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    refs <- findReferences params
+    pure $ pure $ make refs
+
+handleRequest TextDocumentPrepareRename params = whenActiveRequest $ \conf => do
+  logI Channel "Received prepareRename request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    Just (range, placeholder) <- prepareRename params
+      | Nothing => pure $ pure $ make MkNull
+    pure $ pure $ make $ MkPrepareRenamePlaceholderResponse { range, placeholder }
+
+handleRequest TextDocumentRename params = whenActiveRequest $ \conf => do
+  logI Channel "Received rename request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => do logW Rename "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
+                 pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    Just edit <- rename params
+      | Nothing => pure $ pure $ make MkNull
+    pure $ pure $ make edit
 
 handleRequest TextDocumentDefinition params = whenActiveRequest $ \conf => do
   logI Channel "Received gotoDefinition request for \{show params.textDocument.uri}"
