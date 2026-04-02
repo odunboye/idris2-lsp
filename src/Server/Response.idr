@@ -134,8 +134,9 @@ sendDiagnostics : Ref LSPConf LSPConfiguration
                -> (errs : List Error)
                -> Core ()
 sendDiagnostics caps uri version warnings errs = do
-  warningDiagnostics <- traverse (warningToDiagnostic caps uri) warnings
-  errorDiagnostics <- traverse (errorToDiagnostic caps uri) errs
+  content <- gets LSPConf (map snd . lookup uri . virtualDocuments)
+  warningDiagnostics <- traverse (warningToDiagnostic caps uri content) warnings
+  errorDiagnostics <- traverse (errorToDiagnostic caps uri content) errs
   let diagnostics = warningDiagnostics ++ errorDiagnostics
   let params = MkPublishDiagnosticsParams uri version diagnostics
   logI Diagnostic "Sending diagnostic message for \{show uri}"
