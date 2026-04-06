@@ -129,8 +129,22 @@ gotoDefinition params = do
   nameLocs <- gets MD nameLocMap
   let Just (_, name) = findPointInTreeLoc (line, col) nameLocs
     | Nothing => do
-        logD GotoDefinition "No name in nameLocMap at \{show line}:\{show col}, trying import resolution"
-        gotoImportDefinition params.textDocument.uri line col
+        logD GotoDefinition "No name in nameLocMap at \{show line}:\{show col}"
+        -- Check if cursor is on a let-binding or pattern-match binding.
+        -- If so, the cursor IS the definition site — return current position.
+        src <- getSource
+        let srcLines = lines src
+        let lineStr = case drop (cast {to = Nat} line) srcLines of
+                        (l :: _) => l; [] => ""
+        let trimmed = ltrim lineStr
+        if isPrefixOf "let " trimmed
+          then do
+            logD GotoDefinition "Cursor is on a let-binding, returning current position"
+            pure $ Just $ MkLocation params.textDocument.uri
+              (MkRange (MkPosition line col) (MkPosition line col))
+          else do
+            logD GotoDefinition "Trying import resolution"
+            gotoImportDefinition params.textDocument.uri line col
   logI GotoDefinition "Found name \{show name}"
 
   Nothing <- findTypeAt $ anyWithName name $ within (line, col)
