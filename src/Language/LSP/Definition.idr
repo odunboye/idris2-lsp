@@ -180,3 +180,49 @@ gotoDefinition params = do
   logI GotoDefinition "Found definition of \{show name}"
 
   mkLocation globalDef.location
+
+||| Goto declaration: jump to the type signature.
+||| For globals, finds the type declaration in tydecls metadata.
+||| For locals, same as goto-definition (binding site).
+export
+gotoDeclaration : Ref Ctxt Defs
+               => Ref MD Metadata
+               => Ref LSPConf LSPConfiguration
+               => Ref ROpts REPLOpts
+               => DeclarationParams -> Core (Maybe Location)
+gotoDeclaration params = do
+  let line = params.position.line
+  let col  = params.position.character
+  logI GotoDefinition "Declaration check at \{show line}:\{show col}"
+
+  -- Check actual doc
+  Just (actualUri, _) <- gets LSPConf openFile
+    | Nothing => pure Nothing
+  let True = actualUri == params.textDocument.uri
+    | False => pure Nothing
+
+  nameLocs <- gets MD nameLocMap
+  let Just (_, name) = findPointInTreeLoc (line, col) nameLocs
+    | Nothing => pure Nothing
+  logI GotoDefinition "Declaration: found name \{show name}"
+
+  -- For locals, jump to binding site (same as definition)
+  Nothing <- findTypeAt $ anyWithName name $ within (line, col)
+    | Just _ => do
+        mBindFC <- findBindingLoc name
+        case mBindFC of
+          Just bfc => mkLocation (justFC bfc)
+          Nothing => pure Nothing
+
+  -- For globals, find the type declaration
+  meta <- get MD
+  case find (\(_, (n, _, _)) => n == name) meta.tydecls of
+    Just (fc, _) => do
+      logI GotoDefinition "Found declaration for \{show name}"
+      mkLocation (justFC fc)
+    Nothing => do
+      -- Fallback: use GlobalDef location (which covers sig + def)
+      context <- gets Ctxt gamma
+      Just globalDef <- lookupCtxtExact name context
+        | Nothing => pure Nothing
+      mkLocation globalDef.location

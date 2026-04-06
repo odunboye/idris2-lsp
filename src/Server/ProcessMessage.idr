@@ -455,6 +455,15 @@ handleRequest TextDocumentDefinition params = whenActiveRequest $ \conf => do
       | Nothing => pure $ pure $ make MkNull
     pure $ pure $ make link
 
+handleRequest TextDocumentDeclaration params = whenActiveRequest $ \conf => do
+  logI Channel "Received gotoDeclaration request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    Just link <- gotoDeclaration params
+      | Nothing => pure $ pure $ make MkNull
+    pure $ pure $ make link
+
 handleRequest TextDocumentCodeAction params = whenActiveRequest $ \conf => do
   logI Channel "Received codeAction request for \{show params.textDocument.uri}"
   False <- isDirty params.textDocument.uri
