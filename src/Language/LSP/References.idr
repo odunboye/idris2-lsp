@@ -20,6 +20,8 @@ import System.Directory
 import System.File
 import System.Path
 
+-- Find all word-boundary occurrences of a name within given source lines,
+-- returning Location values. Used to supplement metadata for locals.
 -- Check if an FC is within an optional enclosing span.
 -- If no span is given, everything is in scope.
 fcWithinSpan : NonEmptyFC -> Maybe NonEmptyFC -> Bool
@@ -81,6 +83,22 @@ findWordOccurrences needle lineChars = go lineChars 0 Nothing
       in if beforeOk && matchHere && afterOk
          then col :: rest
          else rest
+
+-- Find all word-boundary occurrences of a name within given source lines,
+-- returning Location values. Used to supplement metadata for locals.
+findLocalTextRefs : DocumentURI -> String -> Int -> List String -> List Location
+findLocalTextRefs uri needle startLine lns =
+  let needleChars = unpack needle
+      nlen = cast {to = Int} (length needle)
+   in go needleChars nlen startLine lns
+  where
+    go : List Char -> Int -> Int -> List String -> List Location
+    go _  _    _  []        = []
+    go nc nlen ln (l :: ls) =
+      let cols = findWordOccurrences nc (unpack l)
+          locs = map (\c => MkLocation uri
+                       (MkRange (MkPosition ln c) (MkPosition ln (c + nlen)))) cols
+       in locs ++ go nc nlen (ln + 1) ls
 
 -- Extract the unqualified name string from a Name
 shortName : Name -> Maybe String
@@ -303,11 +321,28 @@ findReferences params = do
       Right content <- readFile path | Left _ => pure inFileRefs
       let fileLines = lines content
       pure $ filter (refMatchesText sn fileLines) inFileRefs
-  logI FindReferences "Found \{show $ length validInFileRefs} in-file references (\{show $ length inFileRefs} before validation, local=\{show isLocal})"
+  logI FindReferences "Found \{show $ length validInFileRefs} metadata references (\{show $ length inFileRefs} before validation, local=\{show isLocal})"
+
+  -- For locals, supplement metadata with text-based search within the definition span.
+  -- The compiler often only records a subset of implicit/local variable occurrences.
+  allLocalRefs <- if isLocal
+    then case (shortName name, defSpan) of
+      (Just sn, Just (_, (dsl, _), (del, _))) => coreLift $ do
+        let path = uriPathToSystemPath uri.path
+        Right content <- readFile path | Left _ => pure validInFileRefs
+        let fileLines = lines content
+        let spanLines = take (cast (del - dsl + 1)) (drop (cast dsl) fileLines)
+        let textRefs = findLocalTextRefs uri sn (cast dsl) spanLines
+        -- Merge: metadata refs + text refs, deduplicated
+        let merged = nub (validInFileRefs ++ textRefs)
+        pure merged
+      _ => pure validInFileRefs
+    else pure validInFileRefs
+  logI FindReferences "Found \{show $ length {a = Location} allLocalRefs} total references (after text supplement)"
 
   -- Cross-file text search — skip for local variables
   if isLocal
-    then pure validInFileRefs
+    then pure allLocalRefs
     else case shortName name of
       Nothing  => pure validInFileRefs
       Just sn  => do
