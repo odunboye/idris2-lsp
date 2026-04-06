@@ -153,46 +153,26 @@ gotoDefinition params = do
 
   Nothing <- findTypeAt $ anyWithName name $ within (line, col)
     | Just _ => do
-        -- Local variable: find its binding site within the enclosing function
+        -- Local variable: find its binding site
         logD GotoDefinition "\{show name} is a local name, searching for binding site"
-        -- First try: metadata-based (scoped to enclosing function)
-        nameLocs <- gets MD nameLocMap
-        src <- getSource
-        let fileLines = lines src
-        let funcSpan = findFunctionSpan fileLines line
-        let scopedOccs = filter (\((_, (sl, _), _), n) => n == name && inSpan sl funcSpan)
-                                (toList nameLocs)
-        -- Always use text-based search to find the true first occurrence
-        -- (including let-binding LHS which metadata misses)
-        let sn = show (dropNS name)
-        case funcSpan of
-          Nothing =>
-            -- No function span; try metadata as last resort
-            case scopedOccs of
-              ((fc, _) :: _) => do
-                logI GotoDefinition "Found binding site for local \{show name} (metadata)"
-                mkLocation (justFC fc)
-              [] => pure Nothing
-          Just (fs, fe) => do
-            let spanLines = take (cast (fe - fs + 1)) (drop (cast fs) fileLines)
-            mLoc <- findFirstTextOccurrence params.textDocument.uri sn fs spanLines
-            case mLoc of
-              Just loc => do
-                -- Don't jump to self — if text search finds cursor position, it's already the def
-                let atCursor = loc.range.start.line == line
-                             && loc.range.start.character == col
-                if atCursor
-                  then do logD GotoDefinition "Already at definition of \{show name}"
-                          pure $ Just loc
-                  else do logI GotoDefinition "Found binding site for local \{show name}"
-                          pure $ Just loc
-              Nothing =>
-                -- Text search failed; try metadata
-                case scopedOccs of
-                  ((fc, _) :: _) => do
-                    logI GotoDefinition "Found binding site for local \{show name} (metadata fallback)"
-                    mkLocation (justFC fc)
-                  [] => pure Nothing
+        -- First try: compiler-recorded binding location (most accurate)
+        mBindFC <- findBindingLoc name
+        case mBindFC of
+          Just bfc => do
+            logI GotoDefinition "Found binding site for local \{show name} (compiler metadata)"
+            mkLocation (justFC bfc)
+          Nothing => do
+            -- Fallback: text-based search for the first occurrence in the function
+            logD GotoDefinition "No compiler binding loc, trying text search"
+            src <- getSource
+            let fileLines = lines src
+            let funcSpan = findFunctionSpan fileLines line
+            let sn = show (dropNS name)
+            case funcSpan of
+              Nothing => pure Nothing
+              Just (fs, fe) => do
+                let spanLines = take (cast (fe - fs + 1)) (drop (cast fs) fileLines)
+                findFirstTextOccurrence params.textDocument.uri sn fs spanLines
 
   context <- gets Ctxt gamma
   Just globalDef <- lookupCtxtExact name context
