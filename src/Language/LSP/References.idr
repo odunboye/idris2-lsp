@@ -55,7 +55,13 @@ findFunctionSpan fileLines cursorLine =
     isDocComment : String -> Bool
     isDocComment s = isPrefixOf "|||" (ltrim s)
 
-    -- Walk backwards from cursor to find the start of the function block
+    -- A blank line is only a top-level boundary if it separates top-level blocks.
+    -- Indented blank lines (inside do-blocks, where-blocks) are NOT boundaries.
+    isTopLevelBoundary : String -> Bool
+    isTopLevelBoundary s = null s || (not (null (unpack s)) && all (== ' ') (unpack s) && length s == 0)
+
+    -- Walk backwards from cursor to find the start of the function block.
+    -- Stop at blank lines only when the NEXT non-blank line is top-level (col 0).
     findStart : List (Int, String) -> Int -> Maybe Int
     findStart ls cursor =
       let before = filter (\(i, _) => i <= cursor) ls
@@ -65,13 +71,22 @@ findFunctionSpan fileLines cursorLine =
         go : List (Int, String) -> Maybe Int -> Maybe Int
         go [] acc = acc
         go ((i, s) :: rest) acc =
-          if null (ltrim s)
-             then acc  -- blank line = boundary
-             else if isPrefixOf "---" (ltrim s)
-                then acc  -- separator line
-                else go rest (Just i)
+          if isPrefixOf "---" (ltrim s) && null (takeWhile isSpace (unpack s))
+             then acc  -- top-level separator
+             else if null (ltrim s)
+               then -- Blank line: only a boundary if we've already seen a top-level line
+                    case acc of
+                      Nothing => go rest acc  -- haven't found anything yet
+                      Just prevLine =>
+                        -- Check if the accumulated start is top-level (col 0)
+                        case drop (cast prevLine) fileLines of
+                          (pl :: _) => if null (takeWhile isSpace (unpack pl))
+                                         then acc  -- prev was top-level, blank is boundary
+                                         else go rest acc  -- prev was indented, skip blank
+                          [] => acc
+               else go rest (Just i)
 
-    -- Walk forwards from cursor to find the end of the function block
+    -- Walk forwards from cursor to find the end of the function block.
     findEnd : List (Int, String) -> Int -> Maybe Int
     findEnd ls cursor =
       let after = filter (\(i, _) => i >= cursor) ls
@@ -80,11 +95,17 @@ findFunctionSpan fileLines cursorLine =
         go : List (Int, String) -> Maybe Int -> Maybe Int
         go [] acc = acc
         go ((i, s) :: rest) acc =
-          if null (ltrim s)
-             then acc  -- blank line = boundary
-             else if isPrefixOf "---" (ltrim s)
-                then acc  -- separator line
-                else go rest (Just i)
+          if isPrefixOf "---" (ltrim s) && null (takeWhile isSpace (unpack s))
+             then acc  -- top-level separator
+             else if null (ltrim s)
+               then -- Blank line: check if next non-blank line is top-level
+                    case dropWhile (\(_, s') => null (ltrim s')) rest of
+                      ((_, nextLine) :: _) =>
+                        if null (takeWhile isSpace (unpack nextLine))
+                           then acc  -- next is top-level, blank is boundary
+                           else go rest (Just i)  -- next is indented, skip blank
+                      [] => acc  -- end of file
+               else go rest (Just i)
 
 -- Determine the rename sub-scope within a function span.
 -- A function block has:
