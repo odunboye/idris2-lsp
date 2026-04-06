@@ -232,6 +232,14 @@ gotoDeclaration params = do
           case findSigLine fs fe fileLines of
             Just sigLn => do
               logI GotoDefinition "Found enclosing declaration at line \{show sigLn}"
-              pure $ Just $ MkLocation params.textDocument.uri
-                (MkRange (MkPosition sigLn 0) (MkPosition sigLn 0))
+              -- Find the specific position of the name on the sig line
+              let sn = show (dropNS name)
+              let sigStr = case drop (cast sigLn) fileLines of
+                             (l :: _) => l; [] => ""
+              case findWordOccurrences (unpack sn) (unpack sigStr) of
+                (c :: _) => pure $ Just $ MkLocation params.textDocument.uri
+                  (MkRange (MkPosition sigLn c)
+                           (MkPosition sigLn (c + cast (length sn))))
+                [] => pure $ Just $ MkLocation params.textDocument.uri
+                  (MkRange (MkPosition sigLn 0) (MkPosition sigLn 0))
             Nothing => pure Nothing
