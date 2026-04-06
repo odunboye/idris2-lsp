@@ -35,13 +35,17 @@ findFirstTextOccurrence : Ref Ctxt Defs
                        => DocumentURI -> String -> Int -> List String -> Core (Maybe Location)
 findFirstTextOccurrence uri needle startLine [] = pure Nothing
 findFirstTextOccurrence uri needle startLine (l :: ls) =
-  let nc = unpack needle
-      cols = findWordOccurrences nc (unpack l)
-   in case cols of
-        (c :: _) => pure $ Just $ MkLocation uri
-          (MkRange (MkPosition startLine c)
-                   (MkPosition startLine (c + cast (length needle))))
-        [] => findFirstTextOccurrence uri needle (startLine + 1) ls
+  let trimmed = ltrim l
+   in if isPrefixOf "|||" trimmed || isPrefixOf "--" trimmed
+        then findFirstTextOccurrence uri needle (startLine + 1) ls  -- skip comments
+        else
+          let nc = unpack needle
+              cols = findWordOccurrences nc (unpack l)
+           in case cols of
+                (c :: _) => pure $ Just $ MkLocation uri
+                  (MkRange (MkPosition startLine c)
+                           (MkPosition startLine (c + cast (length needle))))
+                [] => findFirstTextOccurrence uri needle (startLine + 1) ls
 
 mkLocation' : Ref Ctxt Defs
            => Ref LSPConf LSPConfiguration
