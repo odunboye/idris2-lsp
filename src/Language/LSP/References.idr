@@ -128,6 +128,7 @@ isSigAnnotation s =
 
 -- Find the type signature line within a function block.
 -- Returns the 0-indexed line number of the sig, or Nothing.
+export
 findSigLine : Int -> Int -> List String -> Maybe Int
 findSigLine funcStart funcEnd fileLines =
   go funcStart (take (cast (funcEnd - funcStart + 1)) (drop (cast funcStart) fileLines))

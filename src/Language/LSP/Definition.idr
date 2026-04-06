@@ -195,7 +195,6 @@ gotoDeclaration params = do
   let col  = params.position.character
   logI GotoDefinition "Declaration check at \{show line}:\{show col}"
 
-  -- Check actual doc
   Just (actualUri, _) <- gets LSPConf openFile
     | Nothing => pure Nothing
   let True = actualUri == params.textDocument.uri
@@ -206,23 +205,33 @@ gotoDeclaration params = do
     | Nothing => pure Nothing
   logI GotoDefinition "Declaration: found name \{show name}"
 
-  -- For locals, jump to binding site (same as definition)
-  Nothing <- findTypeAt $ anyWithName name $ within (line, col)
-    | Just _ => do
-        mBindFC <- findBindingLoc name
-        case mBindFC of
-          Just bfc => mkLocation (justFC bfc)
-          Nothing => pure Nothing
-
-  -- For globals, find the type declaration
-  meta <- get MD
-  case find (\(_, (n, _, _)) => n == name) meta.tydecls of
-    Just (fc, _) => do
-      logI GotoDefinition "Found declaration for \{show name}"
-      mkLocation (justFC fc)
+  -- Check if it's a global name
+  context <- gets Ctxt gamma
+  case !(lookupCtxtExact name context) of
+    Just globalDef => do
+      -- Global: find its type declaration in tydecls
+      meta <- get MD
+      case find (\(_, (n, _, _)) => n == name) meta.tydecls of
+        Just (fc, _) => do
+          logI GotoDefinition "Found declaration for global \{show name}"
+          mkLocation (justFC fc)
+        Nothing => do
+          -- Fallback: GlobalDef location (covers sig + def)
+          logI GotoDefinition "No tydecl, using GlobalDef location for \{show name}"
+          mkLocation globalDef.location
     Nothing => do
-      -- Fallback: use GlobalDef location (which covers sig + def)
-      context <- gets Ctxt gamma
-      Just globalDef <- lookupCtxtExact name context
-        | Nothing => pure Nothing
-      mkLocation globalDef.location
+      -- Local: find the enclosing function and jump to its type signature
+      logD GotoDefinition "\{show name} is local, finding enclosing function declaration"
+      src <- getSource
+      let fileLines = lines src
+      let funcSpan = findFunctionSpan fileLines line
+      case funcSpan of
+        Nothing => pure Nothing
+        Just (fs, fe) =>
+          -- Find the type sig line within this function span
+          case findSigLine fs fe fileLines of
+            Just sigLn => do
+              logI GotoDefinition "Found enclosing declaration at line \{show sigLn}"
+              pure $ Just $ MkLocation params.textDocument.uri
+                (MkRange (MkPosition sigLn 0) (MkPosition sigLn 0))
+            Nothing => pure Nothing
