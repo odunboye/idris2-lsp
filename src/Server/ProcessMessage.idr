@@ -539,7 +539,9 @@ handleRequest TextDocumentCodeLens params = whenActiveRequest $ \conf => do
 
 handleRequest TextDocumentFormatting params = whenActiveRequest $ \conf => do
   logI Channel "Formatting request for \{show params.textDocument.uri}"
-  src <- getSource
+  src <- do Just (_, content) <- gets LSPConf (lookup params.textDocument.uri . virtualDocuments)
+              | Nothing => getSource
+            pure content
   let ops  = [unpack "$"]
   let result = formatIdrisSource True True True ops params.options src False
   let edit = MkTextEdit { range = MkRange (MkPosition 0 0) (MkPosition (cast (length (lines src)) + 1) 0)
@@ -549,7 +551,9 @@ handleRequest TextDocumentFormatting params = whenActiveRequest $ \conf => do
 
 handleRequest TextDocumentRangeFormatting params = whenActiveRequest $ \conf => do
   logI Channel "Range formatting request for \{show params.textDocument.uri}"
-  src <- getSource
+  src <- do Just (_, content) <- gets LSPConf (lookup params.textDocument.uri . virtualDocuments)
+              | Nothing => getSource
+            pure content
   let allLines = lines src
   let startLine = cast {to = Nat} params.range.start.line
   let endLine   = cast {to = Nat} params.range.end.line
@@ -562,7 +566,9 @@ handleRequest TextDocumentRangeFormatting params = whenActiveRequest $ \conf => 
 
 handleRequest TextDocumentOnTypeFormatting params = whenActiveRequest $ \conf => do
   logI Channel "OnType formatting at \{show params.position}"
-  src <- getSource
+  src <- do Just (_, content) <- gets LSPConf (lookup params.textDocument.uri . virtualDocuments)
+              | Nothing => getSource
+            pure content
   let allLines = lines src
   let lineIdx = cast {to = Nat} params.position.line
   let ops  = [unpack "$"]
