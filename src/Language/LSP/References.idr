@@ -85,6 +85,39 @@ findFunctionSpan fileLines cursorLine =
                 then acc  -- separator line
                 else go rest (Just i)
 
+-- Determine the rename sub-scope within a function span.
+-- A function block has:
+--   - Optional doc comments (|||)
+--   - Optional visibility/pragma annotations (export, public export, %inline, etc.)
+--   - Type signature: `name : Type`
+--   - Definition clauses: `name args = body` (one or more)
+--
+-- Returns (sigLines, defLines) where each is a (start, end) range.
+-- If the name appears in both sig and def lines, the full span is used.
+-- Otherwise, only the sub-scope containing the cursor is used.
+-- Is this line an annotation (doc comment, visibility, pragma)?
+isSigAnnotation : String -> Bool
+isSigAnnotation s =
+  let t = ltrim s
+   in isPrefixOf "|||" t || isPrefixOf "--" t
+   || isPrefixOf "export" t || isPrefixOf "public" t || isPrefixOf "private" t
+   || isPrefixOf "covering" t || isPrefixOf "partial" t || isPrefixOf "total" t
+   || isPrefixOf "%" t
+
+-- Find the type signature line within a function block.
+-- Returns the 0-indexed line number of the sig, or Nothing.
+findSigLine : Int -> Int -> List String -> Maybe Int
+findSigLine funcStart funcEnd fileLines =
+  go funcStart (take (cast (funcEnd - funcStart + 1)) (drop (cast funcStart) fileLines))
+  where
+    go : Int -> List String -> Maybe Int
+    go _ [] = Nothing
+    go i (s :: rest) =
+      if isSigAnnotation s then go (i + 1) rest
+      else if isInfixOf " : " s then Just i
+      else Nothing
+
+-- Check if a word occurs in any of the given lines.
 -- Characters that can appear inside an Idris2 identifier
 isIdentChar : Char -> Bool
 isIdentChar c = isAlphaNum c || c == '_' || c == '\'' || c == '!'
@@ -110,6 +143,29 @@ findWordOccurrences needle lineChars = go lineChars 0 Nothing
       in if beforeOk && matchHere && afterOk
          then col :: rest
          else rest
+
+-- Check if a word occurs in any of the given lines.
+wordInLines : String -> Int -> Int -> List String -> Bool
+wordInLines needle start end fileLines =
+  let nc = unpack needle
+      ls = take (cast (end - start + 1)) (drop (cast start) fileLines)
+   in any (\s => not (null (findWordOccurrences nc (unpack s)))) ls
+
+-- Determine the rename sub-scope within a function span.
+-- If the name appears in both sig and def, use the full span.
+-- Otherwise, scope to just the sig or just the def based on cursor position.
+findRenameScope : List String -> String -> (funcStart : Int) -> (funcEnd : Int) -> (cursorLine : Int) -> (Int, Int)
+findRenameScope fileLines needle funcStart funcEnd cursorLine =
+  case findSigLine funcStart funcEnd fileLines of
+    Nothing => (funcStart, funcEnd)
+    Just sigLn =>
+      let inSig = wordInLines needle funcStart sigLn fileLines
+          inDef = wordInLines needle (sigLn + 1) funcEnd fileLines
+       in if inSig && inDef
+            then (funcStart, funcEnd)
+            else if cursorLine <= sigLn
+              then (funcStart, sigLn)
+              else (sigLn + 1, funcEnd)
 
 -- Find all word-boundary occurrences of a name within given source lines,
 -- returning Location values. Used to supplement metadata for locals.
@@ -317,9 +373,10 @@ findReferences params = do
                 Nothing => do
                   logI FindReferences "Text fallback (local, no span) for \{show w}"
                   pure $ findLocalTextRefs uri w 0 fileLines
-                Just (dsl, del) => do
+                Just (fs, fe) => do
+                  let (dsl, del) = findRenameScope fileLines w fs fe line
                   let spanLines = take (cast (del - dsl + 1)) (drop (cast dsl) fileLines)
-                  logI FindReferences "Text fallback (local, span \{show dsl}-\{show del}) for \{show w}"
+                  logI FindReferences "Text fallback (local, scope \{show dsl}-\{show del}) for \{show w}"
                   pure $ findLocalTextRefs uri w dsl spanLines
   logI FindReferences "Found name \{show name}"
 
@@ -327,11 +384,20 @@ findReferences params = do
   context <- gets Ctxt gamma
   let isLocal = isNothing !(lookupCtxtExact name context)
 
-  -- Scope check using text-based function boundaries
+  -- Scope check using text-based function boundaries with sub-scope awareness
+  let scopeRange : Maybe (Int, Int)
+      scopeRange = case funcSpan of
+        Nothing => Nothing
+        Just (fs, fe) =>
+          if isLocal
+            then case shortName name of
+              Just sn => Just (findRenameScope fileLines sn fs fe line)
+              Nothing => Just (fs, fe)
+            else Nothing  -- globals: no line restriction
   let lineInScope : Int -> Bool
-      lineInScope l = case funcSpan of
-        Nothing       => not isLocal  -- no span: globals OK, locals blocked
-        Just (dsl, del) => if isLocal then l >= dsl && l <= del else True
+      lineInScope l = case scopeRange of
+        Nothing       => not isLocal
+        Just (dsl, del) => l >= dsl && l <= del
 
   let inScope : NonEmptyFC -> Bool
       inScope (_, (sl, _), _) = lineInScope sl
@@ -349,9 +415,9 @@ findReferences params = do
         sn => filter (refMatchesText sn fileLines) inFileRefs
   logI FindReferences "Found \{show $ length validInFileRefs} metadata refs (local=\{show isLocal})"
 
-  -- For locals, supplement with text search within function span
+  -- For locals, supplement with text search within sub-scope
   allRefs <- if isLocal
-    then case (shortName name, funcSpan) of
+    then case (shortName name, scopeRange) of
       (Just sn, Just (dsl, del)) =>
         let spanLines = take (cast (del - dsl + 1)) (drop (cast dsl) fileLines)
             textRefs = findLocalTextRefs uri sn dsl spanLines
