@@ -263,20 +263,39 @@ findReferences params = do
   nameLocs <- gets MD nameLocMap
   let Just ((origin, _, _), name) = findPointInTreeLoc (line, col) nameLocs
     | Nothing => do
-        -- Metadata miss (e.g. constructor declaration site) — fall back to
-        -- extracting the identifier at the cursor and doing a full text search.
+        -- Metadata miss (e.g. type signature position) — fall back to
+        -- text search scoped to the enclosing function definition.
         logD FindReferences "No name in metadata at \{show line}:\{show col}, trying text fallback"
         let path = uriPathToSystemPath uri.path
         Right content <- coreLift $ readFile path | Left _ => pure []
-        let lineStr = case List.drop (cast {to=Nat} line) (lines content) of
+        let fileLines = lines content
+        let lineStr = case List.drop (cast {to=Nat} line) fileLines of
                            (l :: _) => l; [] => ""
         case extractWordAt lineStr col of
           Nothing => pure []
           Just w  => do
-            roots <- getSearchRoots
-            logI FindReferences "Text fallback searching for \{show w}"
-            -- pass "" as skip so ALL files (including current) are searched
-            findCrossFileRefs roots w ""
+            -- Check if this is a global name
+            context <- gets Ctxt gamma
+            let isGlobal = isJust !(lookupCtxtExact (UN (Basic w)) context)
+            if isGlobal
+              then do
+                roots <- getSearchRoots
+                logI FindReferences "Text fallback (global) searching for \{show w}"
+                findCrossFileRefs roots w ""
+              else do
+                -- Local: scope to enclosing function
+                defs <- get Ctxt
+                let allNames = NameMap.keys defs.gamma.resolvedAs
+                mSpan <- findEnclosingSpan allNames line col
+                case mSpan of
+                  Nothing => do
+                    logI FindReferences "Text fallback (local, no span) for \{show w}"
+                    -- No enclosing span found; search just current file
+                    pure $ findLocalTextRefs uri w 0 fileLines
+                  Just (_, (dsl, _), (del, _)) => do
+                    let spanLines = take (cast (del - dsl + 1)) (drop (cast dsl) fileLines)
+                    logI FindReferences "Text fallback (local, span \{show dsl}-\{show del}) for \{show w}"
+                    pure $ findLocalTextRefs uri w (cast dsl) spanLines
   logI FindReferences "Found name \{show name}"
 
   -- Check if this is a local variable (not in the global context)
