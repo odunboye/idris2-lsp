@@ -1,6 +1,8 @@
 module Server.Formatting
 
 import public Language.LSP.Message.DocumentFormatting
+import Language.LSP.Message.Location
+import Language.LSP.Message.Workspace
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -1093,23 +1095,37 @@ removeTrailingComma (c :: rest) = c :: removeTrailingComma rest
 
 ||| Apply all per-line transforms to a single line.
 export
+-- True if the line is a doc comment (|||) or a line comment (--).
+-- These should only get safe transforms (tabs, trailing whitespace).
+isCommentLine : List Char -> Bool
+isCommentLine cs =
+  let trimmed = dropWhile isSpace cs
+   in charsStartsWith (unpack "|||") trimmed
+   || charsStartsWith (unpack "--") trimmed
+
+export
 transformLine : (doPerLine : Bool) -> List (List Char) -> FormattingOptions -> String -> String
 transformLine False _   _    s = s
 transformLine True  ops opts s =
   let cs    = unpack s
+      -- Safe transforms: always apply
       cs1   = if opts.insertSpaces then tabToSpaces opts.tabSize cs else cs
       cs2   = case opts.trimTrailingWhitespace of
                 Just True => trimTrailingWS cs1
                 _         => cs1
-      cs3   = collapseInteriorSpaces cs2
-      cs4   = commaSpace cs3
-      cs5   = colonSpace cs4
-      cs6   = arrowSpace cs5
-      cs7   = braceSpace cs6
-      cs8   = commentSpace cs7
-      cs9   = operatorSpace ops cs8
-      cs10  = removeTrailingComma cs9
-   in pack cs10
+   in if isCommentLine cs2
+         then pack cs2  -- Comments: only safe transforms
+         else
+           -- Code transforms: spacing normalization
+           let cs3   = collapseInteriorSpaces cs2
+               cs4   = commaSpace cs3
+               cs5   = colonSpace cs4
+               cs6   = arrowSpace cs5
+               cs7   = braceSpace cs6
+               cs8   = commentSpace cs7
+               cs9   = operatorSpace ops cs8
+               cs10  = removeTrailingComma cs9
+            in pack cs10
 
 -- Detect literate Idris code lines (between ```idris and ```)
 isLiterateCode : String -> Bool
@@ -1148,3 +1164,33 @@ formatIdrisSourceRange : (doPerLine : Bool) -> List (List Char) -> FormattingOpt
                       -> String -> (literate : Bool) -> String
 formatIdrisSourceRange doPerLine ops opts src literate =
   formatIdrisSource doPerLine False False ops opts src literate
+
+||| Compute minimal line-level TextEdits between original and formatted source.
+||| Only emits edits for lines that actually changed, avoiding whole-file replacement.
+export
+computeEdits : String -> String -> List TextEdit
+computeEdits original formatted =
+  let origLines = lines original
+      fmtLines  = lines formatted
+   in diffLines 0 origLines fmtLines
+  where
+    diffLines : Int -> List String -> List String -> List TextEdit
+    -- Both exhausted: done
+    diffLines _ [] [] = []
+    -- Extra formatted lines at the end: insert them
+    diffLines ln [] fmts =
+      [MkTextEdit { range = MkRange (MkPosition ln 0) (MkPosition ln 0)
+                  , newText = unlines fmts }]
+    -- Extra original lines at the end: delete them
+    diffLines ln origs [] =
+      [MkTextEdit { range = MkRange (MkPosition ln 0)
+                                    (MkPosition (ln + cast (length origs)) 0)
+                  , newText = "" }]
+    -- Both have lines: compare
+    diffLines ln (o :: os) (f :: fs) =
+      if o == f
+         then diffLines (ln + 1) os fs
+         else MkTextEdit { range = MkRange (MkPosition ln 0)
+                                           (MkPosition (ln + 1) 0)
+                         , newText = f ++ "\n" }
+              :: diffLines (ln + 1) os fs

@@ -544,10 +544,11 @@ handleRequest TextDocumentFormatting params = whenActiveRequest $ \conf => do
             pure content
   let ops  = [unpack "$"]
   let result = formatIdrisSource True True True ops params.options src False
-  let edit = MkTextEdit { range = MkRange (MkPosition 0 0) (MkPosition (cast (length (lines src)) + 1) 0)
-                        , newText = result }
-  let edits : List TextEdit = [edit]
-  pure $ pure $ make edits
+  let edits : List TextEdit = computeEdits src result
+  logI Channel "Formatting: \{show (length edits)} edits (of \{show (length (lines src))} lines)"
+  case edits of
+    [] => pure $ pure $ make MkNull  -- no changes
+    _  => pure $ pure $ make edits
 
 handleRequest TextDocumentRangeFormatting params = whenActiveRequest $ \conf => do
   logI Channel "Range formatting request for \{show params.textDocument.uri}"
@@ -558,11 +559,20 @@ handleRequest TextDocumentRangeFormatting params = whenActiveRequest $ \conf => 
   let startLine = cast {to = Nat} params.range.start.line
   let endLine   = cast {to = Nat} params.range.end.line
   let selected  = take (S endLine `minus` startLine) (drop startLine allLines)
+  let original  = unlines selected
   let ops  = [unpack "$"]
-  let result = formatIdrisSourceRange True ops params.options (unlines selected) False
-  let edit = MkTextEdit { range = params.range, newText = result }
-  let edits : List TextEdit = [edit]
-  pure $ pure $ make edits
+  let result = formatIdrisSourceRange True ops params.options original False
+  let edits : List TextEdit = computeEdits original result
+  case edits of
+    [] => pure $ pure $ make MkNull
+    _  => do
+      -- Offset ranges to the start of the selection
+      let offsetEdits = map (\(MkTextEdit rng txt) =>
+            MkTextEdit { range = MkRange
+              (MkPosition (rng.start.line + params.range.start.line) rng.start.character)
+              (MkPosition (rng.end.line + params.range.start.line) rng.end.character)
+            , newText = txt }) edits
+      pure $ pure $ make offsetEdits
 
 handleRequest TextDocumentOnTypeFormatting params = whenActiveRequest $ \conf => do
   logI Channel "OnType formatting at \{show params.position}"
