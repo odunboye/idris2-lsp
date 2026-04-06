@@ -4,6 +4,7 @@ import Core.Context
 import Core.Core
 import Core.Directory
 import Core.Env
+import Core.FC
 import Core.Metadata
 import Core.Name.Namespace
 import Core.Options
@@ -111,7 +112,17 @@ gotoDefinition params = do
   logI GotoDefinition "Found name \{show name}"
 
   Nothing <- findTypeAt $ anyWithName name $ within (line, col)
-    | Just _ => logD GotoDefinition "\{show name} is a local name" >> pure Nothing
+    | Just _ => do
+        -- Local variable: jump to its binding site (first occurrence in metadata)
+        logD GotoDefinition "\{show name} is a local name, searching for binding site"
+        nameLocs <- gets MD nameLocMap
+        let allOccurrences = filter (\(_, n) => n == name) (toList nameLocs)
+        case allOccurrences of
+          ((fc, _) :: _) => do
+            logI GotoDefinition "Found binding site for local \{show name}"
+            mkLocation (justFC fc)
+          [] => do logD GotoDefinition "No binding site found for \{show name}"
+                   pure Nothing
 
   context <- gets Ctxt gamma
   Just globalDef <- lookupCtxtExact name context
