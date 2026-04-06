@@ -6,6 +6,7 @@ import Core.Directory
 import Core.Env
 import Core.FC
 import Core.Metadata
+import Idris.REPL.Opts
 import Core.Name.Namespace
 import Core.Options
 import Data.List
@@ -19,8 +20,28 @@ import Libraries.Data.PosMap
 import Server.Configuration
 import Server.Log
 import Server.Utils
+import Language.LSP.References
 import System.File
 import System.Path
+
+-- Check if a line number is within a function span
+inSpan : Int -> Maybe (Int, Int) -> Bool
+inSpan _ Nothing = True
+inSpan l (Just (s, e)) = l >= s && l <= e
+
+-- Find the first text occurrence of a word in the given lines
+findFirstTextOccurrence : Ref Ctxt Defs
+                       => Ref LSPConf LSPConfiguration
+                       => DocumentURI -> String -> Int -> List String -> Core (Maybe Location)
+findFirstTextOccurrence uri needle startLine [] = pure Nothing
+findFirstTextOccurrence uri needle startLine (l :: ls) =
+  let nc = unpack needle
+      cols = findWordOccurrences nc (unpack l)
+   in case cols of
+        (c :: _) => pure $ Just $ MkLocation uri
+          (MkRange (MkPosition startLine c)
+                   (MkPosition startLine (c + cast (length needle))))
+        [] => findFirstTextOccurrence uri needle (startLine + 1) ls
 
 mkLocation' : Ref Ctxt Defs
            => Ref LSPConf LSPConfiguration
@@ -90,6 +111,7 @@ export
 gotoDefinition : Ref Ctxt Defs
               => Ref MD Metadata
               => Ref LSPConf LSPConfiguration
+              => Ref ROpts REPLOpts
               => DefinitionParams -> Core (Maybe Location)
 gotoDefinition params = do
   logI GotoDefinition "Checking for \{show params.textDocument.uri} at \{show params.position}"
@@ -113,16 +135,28 @@ gotoDefinition params = do
 
   Nothing <- findTypeAt $ anyWithName name $ within (line, col)
     | Just _ => do
-        -- Local variable: jump to its binding site (first occurrence in metadata)
+        -- Local variable: find its binding site within the enclosing function
         logD GotoDefinition "\{show name} is a local name, searching for binding site"
+        -- First try: metadata-based (scoped to enclosing function)
         nameLocs <- gets MD nameLocMap
-        let allOccurrences = filter (\(_, n) => n == name) (toList nameLocs)
-        case allOccurrences of
+        src <- getSource
+        let fileLines = lines src
+        let funcSpan = findFunctionSpan fileLines line
+        let scopedOccs = filter (\((_, (sl, _), _), n) => n == name && inSpan sl funcSpan)
+                                (toList nameLocs)
+        case scopedOccs of
           ((fc, _) :: _) => do
             logI GotoDefinition "Found binding site for local \{show name}"
             mkLocation (justFC fc)
-          [] => do logD GotoDefinition "No binding site found for \{show name}"
-                   pure Nothing
+          [] => do
+            -- Fallback: text-based search for the first occurrence in the function
+            logD GotoDefinition "No metadata binding site, trying text search"
+            case funcSpan of
+              Nothing => pure Nothing
+              Just (fs, fe) =>
+                let sn = show (dropNS name)
+                    spanLines = take (cast (fe - fs + 1)) (drop (cast fs) fileLines)
+                 in findFirstTextOccurrence params.textDocument.uri sn fs spanLines
 
   context <- gets Ctxt gamma
   Just globalDef <- lookupCtxtExact name context

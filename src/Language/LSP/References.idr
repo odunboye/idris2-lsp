@@ -35,6 +35,7 @@ fcWithinSpan (_, (sl, sc), (el, ec)) (Just (_, (dsl, dsc), (del, dec))) =
 -- non-comment, non-separator line and ends at the last consecutive line
 -- before the next top-level definition or blank separator.
 -- Returns (startLine, endLine) in 0-indexed coordinates.
+export
 findFunctionSpan : List String -> Int -> Maybe (Int, Int)
 findFunctionSpan fileLines cursorLine =
   let ls = zip [0..cast (length fileLines)] fileLines
@@ -124,6 +125,7 @@ isIdentChar c = isAlphaNum c || c == '_' || c == '\'' || c == '!'
 
 -- Find all column positions (0-indexed) where `needle` occurs in `lineChars`
 -- with word boundaries on both sides.
+export
 findWordOccurrences : List Char -> List Char -> List Int
 findWordOccurrences needle lineChars = go lineChars 0 Nothing
   where
