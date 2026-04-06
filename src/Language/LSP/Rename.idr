@@ -57,7 +57,7 @@ rename params = do
         { workDoneToken      = Nothing
         , partialResultToken = Nothing
         , textDocument       = params.textDocument
-        , position           = params.position
+        , position           = (params).position
         , context            = MkReferenceContext { includeDeclaration = True }
         }
   locs <- findReferences refParams

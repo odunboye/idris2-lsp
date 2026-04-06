@@ -81,6 +81,11 @@ arguments (Meta fc n i ts)                             = []
 arguments (PrimVal fc c)                               = []
 arguments (Erased fc why)                              = []
 arguments (TType fc n)                                 = []
+arguments (TFix fc _ _)                                = []
+arguments (TLater fc _ _)                              = []
+arguments (TNext fc _ _)                               = []
+arguments (TTickAbs fc _ _)                            = []
+arguments (TTickApp fc _ _)                            = []
 
 export
 covering
