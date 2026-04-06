@@ -1,10 +1,13 @@
 module Language.LSP.References
 
 import Core.Context
+import Core.Context.Context
 import Core.Core
+import Core.FC
 import Core.Metadata
 import Core.Name
 import Core.Options
+import Libraries.Data.NameMap
 import Data.List
 import Data.String
 import Data.URI
@@ -16,6 +19,42 @@ import Server.Utils
 import System.Directory
 import System.File
 import System.Path
+
+-- Check if an FC is within an optional enclosing span.
+-- If no span is given, everything is in scope.
+fcWithinSpan : NonEmptyFC -> Maybe NonEmptyFC -> Bool
+fcWithinSpan _ Nothing = True
+fcWithinSpan (_, (sl, sc), (el, ec)) (Just (_, (dsl, dsc), (del, dec))) =
+  (sl > dsl || (sl == dsl && sc >= dsc)) &&
+  (el < del || (el == del && ec <= dec))
+
+-- Find the enclosing top-level definition's FC for scoping local variable references.
+-- Scans global definitions for the smallest one whose FC span contains (line, col).
+findEnclosingSpan : Ref Ctxt Defs => List Name -> Int -> Int -> Core (Maybe NonEmptyFC)
+findEnclosingSpan names line col = go names Nothing
+  where
+    spanSize : NonEmptyFC -> Int
+    spanSize (_, (sl, sc), (el, ec)) = (el - sl) * 10000 + (ec - sc)
+
+    containsCursor : NonEmptyFC -> Bool
+    containsCursor (_, (sl, sc), (el, ec)) =
+      (line > sl || (line == sl && col >= sc)) &&
+      (line < el || (line == el && col <= ec))
+
+    go : List Name -> Maybe NonEmptyFC -> Core (Maybe NonEmptyFC)
+    go [] best = pure best
+    go (n :: ns) best = do
+      defs <- get Ctxt
+      case !(lookupCtxtExact n defs.gamma) of
+        Nothing => go ns best
+        Just gdef => case isNonEmptyFC gdef.location of
+          Nothing => go ns best
+          Just fc =>
+            if containsCursor fc
+               then case best of
+                 Nothing => go ns (Just fc)
+                 Just prev => go ns (Just $ if spanSize fc < spanSize prev then fc else prev)
+               else go ns best
 
 -- Characters that can appear inside an Idris2 identifier
 isIdentChar : Char -> Bool
@@ -222,9 +261,36 @@ findReferences params = do
             findCrossFileRefs roots w ""
   logI FindReferences "Found name \{show name}"
 
+  -- Check if this is a local variable (not in the global context)
+  context <- gets Ctxt gamma
+  let isLocal = isNothing !(lookupCtxtExact name context)
+
+  -- For locals, find the enclosing top-level definition span to scope references.
+  -- This prevents renaming `n` in one function from affecting `n` in another.
+  let scopeFilter : NonEmptyFC -> Bool
+      scopeFilter = if isLocal
+        then \(_, (sl, sc), (el, ec)) =>
+          -- For locals, only include references within the same "neighbourhood"
+          -- as the cursor. We find all global defs whose FC contains the cursor,
+          -- and accept refs inside any of those spans.
+          True  -- placeholder, refined below
+        else const True
+
+  defSpan <- if isLocal
+    then do
+      -- Find the enclosing definition: scan global defs for one whose FC covers the cursor
+      defs <- get Ctxt
+      let allNames = NameMap.keys defs.gamma.resolvedAs
+      span <- findEnclosingSpan allNames line col
+      pure span
+    else pure Nothing
+
+  let inScope : NonEmptyFC -> Bool
+      inScope fc = fcWithinSpan fc defSpan
+
   -- Within-file results (accurate, from type-checker metadata)
   let inFile : List NonEmptyFC
-      inFile = map fst $ filter (\((o, _, _), n) => o == origin && n == name) $ toList nameLocs
+      inFile = map fst $ filter (\(fc@(o, _, _), n) => o == origin && n == name && inScope fc) $ toList nameLocs
   let inFileRefs = map (\fc => MkLocation uri (cast {from = NonEmptyFC, to = Range} fc)) inFile
   -- Validate each in-file ref against the source text: the compiler sometimes registers
   -- a type name at the position of a constructor (e.g. `Ev` at `Increment`'s position).
@@ -237,15 +303,17 @@ findReferences params = do
       Right content <- readFile path | Left _ => pure inFileRefs
       let fileLines = lines content
       pure $ filter (refMatchesText sn fileLines) inFileRefs
-  logI FindReferences "Found \{show $ length validInFileRefs} in-file references (\{show $ length inFileRefs} before validation)"
+  logI FindReferences "Found \{show $ length validInFileRefs} in-file references (\{show $ length inFileRefs} before validation, local=\{show isLocal})"
 
-  -- Cross-file text search (approximate, word-boundary grep)
-  case shortName name of
-    Nothing  => pure validInFileRefs
-    Just sn  => do
-      roots <- getSearchRoots
-      logI FindReferences "Searching \{show (length roots)} root(s): \{show roots}"
-      let skipStr = show uri
-      crossRefs <- findCrossFileRefs roots sn skipStr
-      logI FindReferences "Found \{show $ length crossRefs} cross-file references"
-      pure (validInFileRefs ++ crossRefs)
+  -- Cross-file text search — skip for local variables
+  if isLocal
+    then pure validInFileRefs
+    else case shortName name of
+      Nothing  => pure validInFileRefs
+      Just sn  => do
+        roots <- getSearchRoots
+        logI FindReferences "Searching \{show (length roots)} root(s): \{show roots}"
+        let skipStr = show uri
+        crossRefs <- findCrossFileRefs roots sn skipStr
+        logI FindReferences "Found \{show $ length crossRefs} cross-file references"
+        pure (validInFileRefs ++ crossRefs)
