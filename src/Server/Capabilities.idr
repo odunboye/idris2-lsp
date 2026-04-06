@@ -142,15 +142,18 @@ serverCapabilities = MkServerCapabilities
   , codeLensProvider                 = Just codeLensOptions
   , documentLinkProvider             = Just documentLinkOptions
   , colorProvider                    = Just $ make False
-  , documentFormattingProvider       = Just $ make False
-  , documentRangeFormattingProvider  = Just $ make False
-  , documentOnTypeFormattingProvider = Nothing
+  , documentFormattingProvider       = Just $ make True
+  , documentRangeFormattingProvider  = Just $ make True
+  , documentOnTypeFormattingProvider = Just $ MkDocumentOnTypeFormattingOptions
+      { firstTriggerCharacter = '\n'
+      , moreTriggerCharacter = Just [';', '}']
+      }
   , renameProvider                   = Just $ make $ MkRenameOptions { workDoneProgress = Nothing, prepareProvider = Just True }
   , foldingRangeProvider             = Just $ make True
   , executeCommandProvider           = Just executeCommandOptions
   , selectionRangeProvider           = Just $ make False
   , linkedEditingRangeProvider       = Just $ make False
-  , callHierarchyProvider            = Just $ make False
+  , callHierarchyProvider            = Just $ make True
   , inlayHintProvider                = Just $ make inlayHintOptions
   , semanticTokensProvider           = Just $ make semanticTokensOptions
   , monikerProvider                  = Just $ make False

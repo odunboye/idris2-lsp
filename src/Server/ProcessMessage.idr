@@ -46,6 +46,8 @@ import Language.LSP.Completion.Info
 import Language.LSP.Definition
 import Language.LSP.DocumentHighlight
 import Language.LSP.DocumentSymbol
+import Language.LSP.CallHierarchy
+import Language.LSP.CodeLens
 import Language.LSP.FoldingRange
 import Language.LSP.InlayHint
 import Language.LSP.WorkspaceSymbol
@@ -64,6 +66,7 @@ import Libraries.Data.Version
 import Libraries.Utils.Path
 import Parser.Unlit
 import Server.Capabilities
+import Server.Formatting
 import Server.Configuration
 import Server.Diagnostics
 import Server.Log
@@ -526,10 +529,79 @@ handleRequest TextDocumentInlayHint params = whenActiveRequest $ \conf => do
     pure $ pure $ make hints
 
 handleRequest TextDocumentCodeLens params = whenActiveRequest $ \conf => do
-  -- TODO: still unimplemented, but send empty message to avoid errors
-  -- in clients since it's a common request
-  logW Channel $ "Received an unsupported codeLens request"
-  pure $ pure $ make MkNull
+  logI Channel "Code lens request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => do logW Channel "\{show params.textDocument.uri} has unsaved changes"
+                 pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    lenses <- codeLens params
+    pure $ pure $ make lenses
+
+handleRequest TextDocumentFormatting params = whenActiveRequest $ \conf => do
+  logI Channel "Formatting request for \{show params.textDocument.uri}"
+  src <- getSource
+  let ops  = [unpack "$"]
+  let result = formatIdrisSource True True True ops params.options src False
+  let edit = MkTextEdit { range = MkRange (MkPosition 0 0) (MkPosition (cast (length (lines src)) + 1) 0)
+                        , newText = result }
+  let edits : List TextEdit = [edit]
+  pure $ pure $ make edits
+
+handleRequest TextDocumentRangeFormatting params = whenActiveRequest $ \conf => do
+  logI Channel "Range formatting request for \{show params.textDocument.uri}"
+  src <- getSource
+  let allLines = lines src
+  let startLine = cast {to = Nat} params.range.start.line
+  let endLine   = cast {to = Nat} params.range.end.line
+  let selected  = take (S endLine `minus` startLine) (drop startLine allLines)
+  let ops  = [unpack "$"]
+  let result = formatIdrisSourceRange True ops params.options (unlines selected) False
+  let edit = MkTextEdit { range = params.range, newText = result }
+  let edits : List TextEdit = [edit]
+  pure $ pure $ make edits
+
+handleRequest TextDocumentOnTypeFormatting params = whenActiveRequest $ \conf => do
+  logI Channel "OnType formatting at \{show params.position}"
+  src <- getSource
+  let allLines = lines src
+  let lineIdx = cast {to = Nat} params.position.line
+  let ops  = [unpack "$"]
+  case elemAt allLines lineIdx of
+    Nothing => pure $ pure $ make MkNull
+    Just ln => do
+      let opts = MkFormattingOptions
+            { tabSize = params.options.tabSize
+            , insertSpaces = params.options.insertSpaces
+            , trimTrailingWhitespace = params.options.trimTrailingWhitespace
+            , insertFinalNewline = Nothing
+            , trimFinalNewlines = Nothing
+            , other = [] }
+      let formatted = transformLine True ops opts ln
+      let edit = MkTextEdit
+            { range = MkRange (MkPosition params.position.line 0)
+                              (MkPosition params.position.line (cast (length ln)))
+            , newText = formatted }
+      let edits : List TextEdit = [edit]
+      pure $ pure $ make edits
+
+handleRequest TextDocumentPrepareCallHierarchy params = whenActiveRequest $ \conf => do
+  logI Channel "PrepareCallHierarchy for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => do logW Channel "\{show params.textDocument.uri} has unsaved changes"
+                 pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    items <- prepareCallHierarchy params
+    pure $ pure $ make items
+
+handleRequest CallHierarchyIncomingCalls params = whenActiveRequest $ \conf => do
+  logI Channel "IncomingCalls for \{params.item.name}"
+  incoming <- incomingCalls params
+  pure $ pure $ make incoming
+
+handleRequest CallHierarchyOutgoingCalls params = whenActiveRequest $ \conf => do
+  logI Channel "OutgoingCalls for \{params.item.name}"
+  outgoing <- outgoingCalls params
+  pure $ pure $ make outgoing
 
 handleRequest TextDocumentCompletion params = whenActiveRequest $ \conf => do
   logW Channel $ "Received an completion request for \{show params.textDocument.uri}"
