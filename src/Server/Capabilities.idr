@@ -50,6 +50,11 @@ semanticTokensLegend = MkSemanticTokensLegend
   , tokenModifiers = []
   }
 
+inlayHintOptions = MkInlayHintOptions
+  { workDoneProgress = Nothing
+  , resolveProvider  = Nothing
+  }
+
 semanticTokensOptions = MkSemanticTokensOptions
   { legend = semanticTokensLegend
   , range = Just $ make False
@@ -130,7 +135,7 @@ serverCapabilities = MkServerCapabilities
   , declarationProvider              = Just $ make False
   , typeDefinitionProvider           = Just $ make False
   , implementationProvider           = Just $ make False
-  , referencesProvider               = Just $ make False
+  , referencesProvider               = Just $ make True
   , documentHighlightProvider        = Just $ make True
   , documentSymbolProvider           = Just $ make documentSymbolOptions
   , codeActionProvider               = Just $ make codeActionOptions
@@ -140,15 +145,16 @@ serverCapabilities = MkServerCapabilities
   , documentFormattingProvider       = Just $ make False
   , documentRangeFormattingProvider  = Just $ make False
   , documentOnTypeFormattingProvider = Nothing
-  , renameProvider                   = Just $ make False
-  , foldingRangeProvider             = Just $ make False
+  , renameProvider                   = Just $ make $ MkRenameOptions { workDoneProgress = Nothing, prepareProvider = Just True }
+  , foldingRangeProvider             = Just $ make True
   , executeCommandProvider           = Just executeCommandOptions
   , selectionRangeProvider           = Just $ make False
   , linkedEditingRangeProvider       = Just $ make False
   , callHierarchyProvider            = Just $ make False
+  , inlayHintProvider                = Just $ make inlayHintOptions
   , semanticTokensProvider           = Just $ make semanticTokensOptions
   , monikerProvider                  = Just $ make False
-  , workspaceSymbolProvider          = Just $ make False
+  , workspaceSymbolProvider          = Just $ make True
   , workspace                        = Just workspaceServerCapabilities
   , experimental                     = Nothing
   }
