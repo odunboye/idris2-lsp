@@ -158,19 +158,37 @@ gotoDefinition params = do
         let funcSpan = findFunctionSpan fileLines line
         let scopedOccs = filter (\((_, (sl, _), _), n) => n == name && inSpan sl funcSpan)
                                 (toList nameLocs)
-        case scopedOccs of
-          ((fc, _) :: _) => do
-            logI GotoDefinition "Found binding site for local \{show name}"
-            mkLocation (justFC fc)
-          [] => do
-            -- Fallback: text-based search for the first occurrence in the function
-            logD GotoDefinition "No metadata binding site, trying text search"
-            case funcSpan of
-              Nothing => pure Nothing
-              Just (fs, fe) =>
-                let sn = show (dropNS name)
-                    spanLines = take (cast (fe - fs + 1)) (drop (cast fs) fileLines)
-                 in findFirstTextOccurrence params.textDocument.uri sn fs spanLines
+        -- Always use text-based search to find the true first occurrence
+        -- (including let-binding LHS which metadata misses)
+        let sn = show (dropNS name)
+        case funcSpan of
+          Nothing =>
+            -- No function span; try metadata as last resort
+            case scopedOccs of
+              ((fc, _) :: _) => do
+                logI GotoDefinition "Found binding site for local \{show name} (metadata)"
+                mkLocation (justFC fc)
+              [] => pure Nothing
+          Just (fs, fe) => do
+            let spanLines = take (cast (fe - fs + 1)) (drop (cast fs) fileLines)
+            mLoc <- findFirstTextOccurrence params.textDocument.uri sn fs spanLines
+            case mLoc of
+              Just loc => do
+                -- Don't jump to self — if text search finds cursor position, it's already the def
+                let atCursor = loc.range.start.line == line
+                             && loc.range.start.character == col
+                if atCursor
+                  then do logD GotoDefinition "Already at definition of \{show name}"
+                          pure $ Just loc
+                  else do logI GotoDefinition "Found binding site for local \{show name}"
+                          pure $ Just loc
+              Nothing =>
+                -- Text search failed; try metadata
+                case scopedOccs of
+                  ((fc, _) :: _) => do
+                    logI GotoDefinition "Found binding site for local \{show name} (metadata fallback)"
+                    mkLocation (justFC fc)
+                  [] => pure Nothing
 
   context <- gets Ctxt gamma
   Just globalDef <- lookupCtxtExact name context
