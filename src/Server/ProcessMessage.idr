@@ -785,11 +785,16 @@ handleNotification TextDocumentDidClose params = whenActiveNotification $ \conf 
 
 handleNotification WorkspaceDidChangeWorkspaceFolders params = whenActiveNotification $ \conf => do
   logI Channel "Received didChangeWorkspaceFolders notification"
-  -- Stage 1: acknowledge the notification so the client stops warning.
-  -- Folder-keyed state (per-folder Defs, ipkg, diagnostics) arrives in stage 2;
-  -- until then, the authoritative root list stays as-initialized and cross-
-  -- folder operations only benefit from whatever was advertised at startup.
-  logW Server "workspace/didChangeWorkspaceFolders received but folder set not yet mutable; restart the server to pick up changes"
+  let addedPaths   = map (\f => uriPathToSystemPath f.uri.path) params.event.added
+  let removedPaths = map (\f => uriPathToSystemPath f.uri.path) params.event.removed
+  existing <- gets LSPConf workspaceRoots
+  let updated = nub $ filter (\r => not (r `elem` removedPaths)) existing ++ addedPaths
+  update LSPConf ({ workspaceRoots := updated })
+  logI Server "Workspace roots updated: \{show updated}"
+  -- Single-root compiler state is unchanged: Defs/UState/MD/Syn/REPLOpts stay
+  -- global and are rebuilt via resetContext + buildDeps on folder switch.
+  -- Per-folder compilation state is deferred until we can afford the Core
+  -- context clone that Idris2's mutable IOArray-backed Context demands.
 
 handleNotification method params = whenActiveNotification $ \conf =>
   logW Channel "Received unhandled notification for method \{stringify $ toJSON method}"
