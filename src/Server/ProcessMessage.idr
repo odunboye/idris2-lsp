@@ -353,12 +353,30 @@ handleRequest :
     -> (params : MessageParams method)
     -> Core (Either ResponseError (ResponseResult method))
 
+-- Extract the list of workspace root directories advertised by the client
+-- during initialization.  Prefers `workspaceFolders` (multi-root aware
+-- clients), falls back to `rootUri`, and otherwise leaves the list empty so
+-- the server can still fall back to its own working directory.
+rootsFromInitialize : InitializeParams -> List String
+rootsFromInitialize params =
+  let folders = case params.workspaceFolders of
+                  Just (Here fs) => map (\f => uriPathToSystemPath f.uri.path) fs
+                  _              => []
+      rootUri = case params.rootUri of
+                  Here uri => [uriPathToSystemPath uri.path]
+                  There _  => []
+      explicit = if null folders then rootUri else folders
+   in nub explicit
+
 handleRequest Initialize params = do
   logI Channel "Received initialization request"
   whenJust params.initializationOptions processSettings
 
-  update LSPConf ({ initialized := Just params })
+  let roots = rootsFromInitialize params
+  update LSPConf ({ initialized := Just params, workspaceRoots := roots })
   logI Server "Server initialized and configured"
+  unless (null roots) $
+    logI Server "Workspace roots: \{show roots}"
   pure $ pure $ MkInitializeResult serverCapabilities (Just serverInfo)
 
 handleRequest Shutdown params = do
@@ -764,6 +782,14 @@ handleNotification TextDocumentDidClose params = whenActiveNotification $ \conf 
                   , virtualDocuments $= delete params.textDocument.uri
                   })
   logI Server $ "File \{show params.textDocument.uri} closed"
+
+handleNotification WorkspaceDidChangeWorkspaceFolders params = whenActiveNotification $ \conf => do
+  logI Channel "Received didChangeWorkspaceFolders notification"
+  -- Stage 1: acknowledge the notification so the client stops warning.
+  -- Folder-keyed state (per-folder Defs, ipkg, diagnostics) arrives in stage 2;
+  -- until then, the authoritative root list stays as-initialized and cross-
+  -- folder operations only benefit from whatever was advertised at startup.
+  logW Server "workspace/didChangeWorkspaceFolders received but folder set not yet mutable; restart the server to pick up changes"
 
 handleNotification method params = whenActiveNotification $ \conf =>
   logW Channel "Received unhandled notification for method \{stringify $ toJSON method}"

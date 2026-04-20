@@ -310,26 +310,19 @@ refMatchesText needle fileLines (MkLocation _ rng) =
          in actual == needle
 
 -- Collect unique search roots from the LSP workspace configuration.
--- Prefers rootUri / workspaceFolders sent by the client; falls back to
--- the Idris2 working directory.
+-- Uses the authoritative `workspaceRoots` list maintained by the server
+-- (populated at initialize from workspaceFolders / rootUri), falling back
+-- to the Idris2 working directory if the client advertised none.
 getSearchRoots : Ref LSPConf LSPConfiguration
               => Ref Ctxt Defs
               => Core (List String)
 getSearchRoots = do
-  defs <- get Ctxt
-  let wdir = defs.options.dirs.working_dir
-  conf <- gets LSPConf initialized
-  case conf of
-    Nothing => pure [wdir]
-    Just params =>
-      let rootPath  = case params.rootUri of
-                        Here uri => Just (uriPathToSystemPath uri.path)
-                        There _  => Nothing
-          folders   = case params.workspaceFolders of
-                        Just (Here fs) => map (\f => uriPathToSystemPath f.uri.path) fs
-                        _              => []
-          explicit  = mapMaybe id [rootPath] ++ folders
-       in pure $ if null explicit then [wdir] else nub explicit
+  roots <- gets LSPConf workspaceRoots
+  case roots of
+    [] => do
+      defs <- get Ctxt
+      pure [defs.options.dirs.working_dir]
+    _ => pure (nub roots)
 
 -- Search all .idr files under each of `rootDirs` for `needle`, skipping the
 -- current file.  Files are deduplicated across roots before searching so that

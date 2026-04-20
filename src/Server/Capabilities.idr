@@ -105,8 +105,8 @@ executeCommandOptions = MkExecuteCommandOptions
   }
 
 workspaceFoldersServerCapabilities = MkWorkspaceFoldersServerCapabilities
-  { supported           = Just False
-  , changeNotifications = Nothing
+  { supported           = Just True
+  , changeNotifications = Just (make True)
   }
 
 fileOperationServerCapabilities = MkFileOperationsServerCapabilities

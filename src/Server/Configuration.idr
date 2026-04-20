@@ -71,6 +71,11 @@ record LSPConfiguration where
   virtualDocuments : SortedMap DocumentURI (Int, String) -- Version content
   ||| Insert only function name for completions
   briefCompletions : Bool
+  ||| Workspace root directories advertised by the client.
+  ||| Populated from `workspaceFolders` / `rootUri` at initialize time, and
+  ||| updated by `workspace/didChangeWorkspaceFolders`.  Empty until the
+  ||| client has completed initialization.
+  workspaceRoots : List String
 
 ||| Server default configuration. Uses standard input and standard output for input/output.
 export
@@ -95,4 +100,5 @@ defaultConfig =
     , completionCache         = empty
     , virtualDocuments        = empty
     , briefCompletions       = False
+    , workspaceRoots          = []
     }
