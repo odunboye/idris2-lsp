@@ -69,6 +69,7 @@ import Server.Capabilities
 import Server.Formatting
 import Server.Configuration
 import Server.Diagnostics
+import Server.Folders
 import Server.Log
 import Server.QuickFix
 import Server.Response
