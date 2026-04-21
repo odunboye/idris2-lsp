@@ -723,6 +723,7 @@ handleNotification : Ref LSPConf LSPConfiguration
                   => Ref Syn SyntaxInfo
                   => Ref MD Metadata
                   => Ref ROpts REPLOpts
+                  => Ref Folders FolderStore
                   => (method : Method Client Notification)
                   -> (params : MessageParams method)
                   -> Core ()
@@ -792,10 +793,27 @@ handleNotification WorkspaceDidChangeWorkspaceFolders params = whenActiveNotific
   let updated = nub $ filter (\r => not (r `elem` removedPaths)) existing ++ addedPaths
   update LSPConf ({ workspaceRoots := updated })
   logI Server "Workspace roots updated: \{show updated}"
-  -- Single-root compiler state is unchanged: Defs/UState/MD/Syn/REPLOpts stay
-  -- global and are rebuilt via resetContext + buildDeps on folder switch.
-  -- Per-folder compilation state is deferred until we can afford the Core
-  -- context clone that Idris2's mutable IOArray-backed Context demands.
+  -- Drop cached per-folder state for removed folders so memory doesn't
+  -- grow unbounded on folder churn.  If the removed folder was the
+  -- default, pick a new default from whichever root is still present.
+  store <- get Folders
+  let states'     = foldl (\m, r => delete r m) store.states removedPaths
+  let defaultGone = maybe False (\d => d `elem` removedPaths) store.defaultFolder
+  let newDefault  : Maybe String
+                  = if defaultGone
+                       then case updated of
+                              []       => Nothing
+                              (r :: _) => Just r
+                       else store.defaultFolder
+  -- If the current folder was removed, null it out; the next withFolder
+  -- call will fall back to defaultFolder (or run body unswapped if none).
+  let currentGone = maybe False (\c => c `elem` removedPaths) store.currentFolder
+  let newCurrent  : Maybe String
+                  = if currentGone then Nothing else store.currentFolder
+  put Folders ({ states := states'
+               , defaultFolder := newDefault
+               , currentFolder := newCurrent
+               } store)
 
 handleNotification method params = whenActiveNotification $ \conf =>
   logW Channel "Received unhandled notification for method \{stringify $ toJSON method}"
