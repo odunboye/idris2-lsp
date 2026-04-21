@@ -26,6 +26,7 @@ import Language.LSP.Message
 import Language.LSP.Utils
 import Libraries.Utils.Path
 import Server.Configuration
+import Server.Folders
 import Server.Log
 import Server.ProcessMessage
 import Server.Response
@@ -153,49 +154,19 @@ runServer = handleMessage >> runServer
 startServer : IO ()
 startServer =
   coreRun (do l <- newRef LSPConf defaultConfig
-              defs <- initDefs
-              c <- newRef Ctxt defs
-              s <- newRef Syn initSyntax
-              addPrimitives
-              bprefix <- coreLift $ idrisGetEnv "IDRIS2_PREFIX"
-              the (Core ()) $ case bprefix of
-                   Just p => setPrefix p
-                   Nothing => setPrefix yprefix
-              bpath <- coreLift $ idrisGetEnv "IDRIS2_PATH"
-              the (Core ()) $ case bpath of
-                   Just path => do traverseList1_ addExtraDir (map trim (split (==pathSeparator) path))
-                   Nothing => pure ()
-              bdata <- coreLift $ idrisGetEnv "IDRIS2_DATA"
-              the (Core ()) $ case bdata of
-                   Just path => do traverseList1_ addDataDir (map trim (split (==pathSeparator) path))
-                   Nothing => pure ()
-              blibs <- coreLift $ idrisGetEnv "IDRIS2_LIBS"
-              the (Core ()) $ case blibs of
-                   Just path => do traverseList1_ addLibDir (map trim (split (==pathSeparator) path))
-                   Nothing => pure ()
-              pdirs <- coreLift $ idrisGetEnv "IDRIS2_PACKAGE_PATH"
-              the (Core ()) $ case pdirs of
-                   Just path => do traverseList1_ addPackageSearchPath (map trim (split (==pathSeparator) path))
-                   Nothing => pure ()
-              cg <- coreLift $ idrisGetEnv "IDRIS2_CG"
-              the (Core ()) $ case cg of
-                   Just e => case getCG (options defs) e of
-                                  Just cg => setCG cg
-                                  Nothing => throw (InternalError ("Unknown code generator " ++ show e))
-                   Nothing => pure ()
-              addPackageSearchPath !pkgGlobalDirectory
-              addPkgDir "prelude" anyBounds
-              addPkgDir "base" anyBounds
-              addDataDir (prefix_dir (dirs (options defs)) </> ("idris2-" ++ showVersion False Idris.Version.version) </> "support")
-              addLibDir (prefix_dir (dirs (options defs)) </> ("idris2-" ++ showVersion False Idris.Version.version) </> "lib")
               Just cwd <- coreLift $ currentDir
                 | Nothing => throw (InternalError "Can't get current directory")
-              addLibDir cwd
-              -- Set verbosity level to none, i.e. dump (almost) no output to stdout.
-              --                                                vvvvvvv
-              o <- newRef ROpts (Opts.defaultOpts Nothing (REPL NoneLvl) [])
-              u <- newRef UST initUState
-              m <- newRef MD (initMetadata (Virtual Interactive))
+              -- Run the compiler startup path once, against the process cwd.
+              -- Subsequent folders (when withFolder is wired in) will call
+              -- the same factory with their own paths.
+              fs <- initFolderState cwd
+              c <- newRef Ctxt fs.defs
+              u <- newRef UST fs.ust
+              m <- newRef MD fs.md
+              s <- newRef Syn fs.syn
+              o <- newRef ROpts fs.ropts
+              -- Folder store starts empty; populated lazily by withFolder.
+              f <- newRef Folders initFolderStore
               runServer)
     (\err => fPutStrLn stderr ("CRITICAL UNCAUGHT ERROR " ++ show err) *> exitWith (ExitFailure 1))
     (\res => pure ())
