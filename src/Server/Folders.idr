@@ -89,6 +89,20 @@ seedFolderStore folder fs = MkFolderStore
   , defaultFolder = Just folder
   }
 
+||| Longest-prefix match a filesystem path against a list of workspace
+||| roots.  Returns the matching root, or `Nothing` if none cover the path.
+|||
+||| Used by `handleMessage` to map a document's filesystem path to its
+||| owning workspace folder before calling `withFolder`.
+export
+folderForPath : List String -> String -> Maybe String
+folderForPath roots path =
+  let matches = filter (\r => r `isPrefixOf` path) roots
+      sorted  = sortBy (\a, b => compare (length b) (length a)) matches
+   in case sorted of
+        []       => Nothing
+        (r :: _) => Just r
+
 ||| Build a fully-initialized `FolderState` for the given folder path.
 |||
 ||| Runs the compiler startup path (`addPrimitives`, env-variable-driven
