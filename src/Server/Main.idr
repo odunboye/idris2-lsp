@@ -21,6 +21,7 @@ import Idris.SetOptions
 import Idris.Syntax
 import Idris.Version
 import IdrisPaths
+import Data.URI
 import Language.JSON
 import Language.LSP.Message
 import Language.LSP.Utils
@@ -71,12 +72,36 @@ parseHeaderPart h = do
     Just StartContent => pure $ Right Nothing
     Nothing => pure $ Right Nothing
 
+-- Extract the target workspace folder for a message, if multi-root routing
+-- should apply.  Returns `Nothing` (so `withFolder` takes the fast path)
+-- when fewer than two roots are advertised, or when the message has no
+-- usable `params.textDocument.uri`.  Otherwise, returns the owning folder
+-- via longest-prefix match.
+extractTargetFolder : Ref LSPConf LSPConfiguration
+                   => List (String, JSON) -> Core (Maybe String)
+extractTargetFolder fields = do
+  roots <- gets LSPConf workspaceRoots
+  case roots of
+    []     => pure Nothing
+    [_]    => pure Nothing
+    _ :: _ => pure $ do
+      JObject ps <- lookup "params" fields
+        | _ => Nothing
+      JObject td <- lookup "textDocument" ps
+        | _ => Nothing
+      JString u <- lookup "uri" td
+        | _ => Nothing
+      let Right uri = escapeAndParseURI u
+        | _ => Nothing
+      folderForPath roots (uriPathToSystemPath uri.path)
+
 handleMessage : Ref LSPConf LSPConfiguration
             => Ref Ctxt Defs
             => Ref UST UState
             => Ref Syn SyntaxInfo
             => Ref MD Metadata
             => Ref ROpts REPLOpts
+            => Ref Folders FolderStore
             => Core ()
 handleMessage = do
   inputHandle <- gets LSPConf inputHandle
@@ -101,6 +126,10 @@ handleMessage = do
   let Just (JString "2.0") = lookup "jsonrpc" fields
     | _ => do logE Channel "Message has no jsonrpc field"
               sendUnknownResponseMessage (invalidRequest "jsonrpc is not \"2.0\"")
+  -- Determine the target folder for this message (multi-root only).
+  -- `Nothing` means `withFolder` takes the fast path: single-root clients
+  -- or messages without a routable URI see no swap.
+  target <- extractTargetFolder fields
   case lookup "method" fields of
     Just methodJSON => do -- request or notification
       case lookup "id" fields of
@@ -116,7 +145,7 @@ handleMessage = do
             | _ => do logE Channel "Message with method \{show (toJSON method)} has invalid parameters"
                       sendResponseMessage method $ Failure (extend id) (invalidParams "Invalid params for send \{show methodJSON}")
           -- handleRequest can be modified to use a callback if needed
-          result <- catch (handleRequest method params) $ \err => do
+          result <- withFolder target $ catch (handleRequest method params) $ \err => do
             logE Server "Error while handling request: \{show err}"
             resetContext (Virtual Interactive)
             pure $ Left (MkResponseError (Custom 4) (show err) JNull)
@@ -132,7 +161,7 @@ handleMessage = do
           let Just params = fromMaybeJSONParameters method (lookup "params" fields)
             | _ => do logE Channel "Message with method \{show (toJSON method)} has invalid parameters"
                       sendUnknownResponseMessage $ invalidParams "Invalid params for send \{show methodJSON}"
-          catch (handleNotification method params) $ \err => do
+          withFolder target $ catch (handleNotification method params) $ \err => do
             logE Server "Error while handling notification: \{show err}"
             resetContext (Virtual Interactive)
 
@@ -148,6 +177,7 @@ runServer : Ref LSPConf LSPConfiguration
          => Ref Syn SyntaxInfo
          => Ref MD Metadata
          => Ref ROpts REPLOpts
+         => Ref Folders FolderStore
          => Core ()
 runServer = handleMessage >> runServer
 
