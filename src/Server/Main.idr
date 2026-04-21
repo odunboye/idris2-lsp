@@ -165,8 +165,10 @@ startServer =
               m <- newRef MD fs.md
               s <- newRef Syn fs.syn
               o <- newRef ROpts fs.ropts
-              -- Folder store starts empty; populated lazily by withFolder.
-              f <- newRef Folders initFolderStore
+              -- Seed the folder store with cwd's state, so it's recognised
+              -- as already-loaded and future withFolder calls for cwd take
+              -- the fast path.
+              f <- newRef Folders (seedFolderStore cwd fs)
               runServer)
     (\err => fPutStrLn stderr ("CRITICAL UNCAUGHT ERROR " ++ show err) *> exitWith (ExitFailure 1))
     (\res => pure ())
