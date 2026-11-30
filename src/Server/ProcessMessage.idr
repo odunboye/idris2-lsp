@@ -10,6 +10,7 @@ import Core.Directory
 import Core.InitPrimitives
 import Core.Env
 import Core.Metadata
+import Core.Options
 import Core.UnifyState
 import Data.List
 import Data.List1
@@ -226,6 +227,7 @@ loadURI conf uri version = do
     | False => do let msg = "Cannot change current directory to \{show startFolder}, folder of \{show startFile}"
                   logE Server msg
                   pure $ Left msg
+  post <- newRef PostS defaultPost
   Right fname <- catch (maybe (Left "Cannot find the ipkg file") Right <$> findIpkg (Just fpath))
                        (pure . Left . show)
     | Left err => do let msg = "Cannot load ipkg file for \{show uri}: \{show err}"
