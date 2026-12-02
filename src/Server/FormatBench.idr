@@ -5,7 +5,7 @@ import Data.List
 import Data.Nat
 import Data.String
 import Language.LSP.Message.DocumentFormatting
-import Server.ProcessMessage
+import Server.Formatting
 import System.Clock
 
 defaultOpts : FormattingOptions

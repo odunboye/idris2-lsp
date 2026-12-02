@@ -69,6 +69,8 @@ record LSPConfiguration where
   completionCache : SortedMap DocumentURI (SortedMap Completion.Info.NameCategory (List Entry))
   ||| Virtual file content caches
   virtualDocuments : SortedMap DocumentURI (Int, String) -- Version content
+  ||| Documents currently synchronized by the client.
+  synchronizedDocuments : SortedSet DocumentURI
   ||| Insert only function name for completions
   briefCompletions : Bool
   ||| Workspace root directories advertised by the client.
@@ -99,6 +101,7 @@ defaultConfig =
     , nextRequestId           = 0
     , completionCache         = empty
     , virtualDocuments        = empty
+    , synchronizedDocuments   = empty
     , briefCompletions       = False
     , workspaceRoots          = []
     }

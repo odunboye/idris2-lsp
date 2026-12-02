@@ -5,20 +5,20 @@
 ### Per-line transforms
 - [x] Trailing whitespace trimming
 - [x] Tab → space conversion
-- [x] Line ending normalization (CRLF/CR → LF)
+- [x] Preserve LF, CRLF, and CR line endings
 - [x] Interior space collapsing
 - [x] Comma spacing (`a,b` → `a, b`)
 - [x] Colon spacing (`x:Nat` → `x : Nat`)
 - [x] Equals / `==` / `/=` / `:=` spacing
 - [x] Brace spacing (`{x}` → `{ x }`)
-- [x] Pipe `|` / `||` / `&&` / `++` / `<-` spacing
+- [x] Pipe `||` / `&&` / `++` / `<-` spacing
 - [x] Arrow `->` / `=>` spacing
 - [x] Configurable operator spacing (default: `$`; arithmetic ops opt-in via `operatorSpacingOps`)
-- [x] Comment spacing (`--x` → `-- x`)
+- [x] Preserve line, block, and documentation comments verbatim
 - [x] Trailing comma removal in records
 
 ### Structural (multi-line)
-- [x] Blank line normalization (collapse multiples / strip leading + trailing)
+- [x] Blank line normalization (collapse consecutive internal blank lines and strip leading blanks)
 - [x] Blank line after `module` declaration
 - [x] Import block: sorting + deduplication + blank after block
 - [x] Type signature + definition cohesion (no blank between them)
@@ -29,8 +29,15 @@
 
 ### LSP handlers
 - [x] `textDocument/formatting` — full-file formatting
-- [x] `textDocument/rangeFormatting` — per-line transforms only, no structural normalization
-- [x] `textDocument/onTypeFormatting` — same as range formatting, triggered on keystroke
+- [x] `textDocument/rangeFormatting` — only edits that fit within the requested line and column bounds
+- [x] `textDocument/onTypeFormatting` — per-line formatting on the advertised triggers; newline formats the completed line
+
+The server formats the synchronized editor buffer. It preserves lines with
+string or character literals, comments, and code generator directives. If
+lexing cannot establish safe boundaries, or the document is literate Idris,
+the server returns no edits. Full-document formatting honors
+`insertFinalNewline` and `trimFinalNewlines`. Range and on-type formatting leave
+line endings and EOF untouched.
 
 ---
 
