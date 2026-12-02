@@ -50,6 +50,11 @@ semanticTokensLegend = MkSemanticTokensLegend
   , tokenModifiers = []
   }
 
+inlayHintOptions = MkInlayHintOptions
+  { workDoneProgress = Nothing
+  , resolveProvider  = Nothing
+  }
+
 semanticTokensOptions = MkSemanticTokensOptions
   { legend = semanticTokensLegend
   , range = Just $ make False
@@ -89,19 +94,14 @@ codeLensOptions = MkCodeLensOptions
   , resolveProvider  = Nothing
   }
 
-documentLinkOptions = MkDocumentLinkOptions
-  { workDoneProgress = Nothing
-  , resolveProvider  = Nothing
-  }
-
 executeCommandOptions = MkExecuteCommandOptions
   { workDoneProgress = Nothing
   , commands         = ["repl", "exprSearchWithHints", "refineHoleWithHints", "metavars"]
   }
 
 workspaceFoldersServerCapabilities = MkWorkspaceFoldersServerCapabilities
-  { supported           = Just False
-  , changeNotifications = Nothing
+  { supported           = Just True
+  , changeNotifications = Just (make True)
   }
 
 fileOperationServerCapabilities = MkFileOperationsServerCapabilities
@@ -127,28 +127,35 @@ serverCapabilities = MkServerCapabilities
   , hoverProvider                    = Just $ make True
   , signatureHelpProvider            = Just signatureHelpOptions
   , definitionProvider               = Just $ make definitionOptions
-  , declarationProvider              = Just $ make False
+  , declarationProvider              = Just $ make True
   , typeDefinitionProvider           = Just $ make False
   , implementationProvider           = Just $ make False
-  , referencesProvider               = Just $ make False
+  , referencesProvider               = Just $ make True
   , documentHighlightProvider        = Just $ make True
   , documentSymbolProvider           = Just $ make documentSymbolOptions
   , codeActionProvider               = Just $ make codeActionOptions
   , codeLensProvider                 = Just codeLensOptions
-  , documentLinkProvider             = Just documentLinkOptions
+  , documentLinkProvider             = Nothing
   , colorProvider                    = Just $ make False
-  , documentFormattingProvider       = Just $ make False
-  , documentRangeFormattingProvider  = Just $ make False
-  , documentOnTypeFormattingProvider = Nothing
-  , renameProvider                   = Just $ make False
-  , foldingRangeProvider             = Just $ make False
+  , documentFormattingProvider       = Just $ make True
+  , documentRangeFormattingProvider  = Just $ make True
+  , documentOnTypeFormattingProvider = Just $ MkDocumentOnTypeFormattingOptions
+      { firstTriggerCharacter = '\n'
+      , moreTriggerCharacter = Just [';', '}']
+      }
+  , renameProvider                   = Just $ make $ MkRenameOptions { workDoneProgress = Nothing, prepareProvider = Just True }
+  , foldingRangeProvider             = Just $ make True
   , executeCommandProvider           = Just executeCommandOptions
   , selectionRangeProvider           = Just $ make False
   , linkedEditingRangeProvider       = Just $ make False
-  , callHierarchyProvider            = Just $ make False
+  , callHierarchyProvider            = Just $ make True
+  , inlayHintProvider                = Just $ make inlayHintOptions
   , semanticTokensProvider           = Just $ make semanticTokensOptions
   , monikerProvider                  = Just $ make False
-  , workspaceSymbolProvider          = Just $ make False
+  , typeHierarchyProvider            = Nothing
+  , inlineValueProvider              = Nothing
+  , diagnosticProvider               = Nothing
+  , workspaceSymbolProvider          = Just $ make True
   , workspace                        = Just workspaceServerCapabilities
   , experimental                     = Nothing
   }

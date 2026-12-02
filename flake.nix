@@ -5,12 +5,12 @@
     nixpkgs.url = "github:nixos/nixpkgs";
 
     idris = {
-      url = "github:idris-lang/Idris2";
+      url = "github:odunboye/Idris2/e790f4cc18d16f9d412f3ad5eae112e4d75789ae";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
     lspLib = {
-      url = "github:idris-community/LSP-lib";
+      url = "github:odunboye/LSP-lib/7d25b1c5ff9611f1eea0f78a998eb34a195345e8";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.idris.follows = "idris";
       inputs.idris2Lsp.follows = "idris2Lsp";

@@ -5,6 +5,7 @@ module Server.Main
 
 import Core.Context
 import Core.Core
+import Core.Options
 import Core.Directory
 import Core.InitPrimitives
 import Core.Metadata
@@ -21,11 +22,13 @@ import Idris.SetOptions
 import Idris.Syntax
 import Idris.Version
 import IdrisPaths
+import Data.URI
 import Language.JSON
 import Language.LSP.Message
 import Language.LSP.Utils
 import Libraries.Utils.Path
 import Server.Configuration
+import Server.Folders
 import Server.Log
 import Server.ProcessMessage
 import Server.Response
@@ -70,6 +73,29 @@ parseHeaderPart h = do
     Just StartContent => pure $ Right Nothing
     Nothing => pure $ Right Nothing
 
+-- Extract the target workspace folder for a message, if multi-root routing
+-- should apply.  Returns `Nothing` (so `withFolder` takes the fast path)
+-- when fewer than two roots are advertised, or when the message has no
+-- usable `params.textDocument.uri`.  Otherwise, returns the owning folder
+-- via longest-prefix match.
+extractTargetFolder : Ref LSPConf LSPConfiguration
+                   => List (String, JSON) -> Core (Maybe String)
+extractTargetFolder fields = do
+  roots <- gets LSPConf workspaceRoots
+  case roots of
+    []     => pure Nothing
+    [_]    => pure Nothing
+    _ :: _ => pure $ do
+      JObject ps <- lookup "params" fields
+        | _ => Nothing
+      JObject td <- lookup "textDocument" ps
+        | _ => Nothing
+      JString u <- lookup "uri" td
+        | _ => Nothing
+      let Right uri = escapeAndParseURI u
+        | _ => Nothing
+      folderForPath roots (uriPathToSystemPath uri.path)
+
 handleMessage : Ref LSPConf LSPConfiguration
             => Ref Ctxt Defs
             => Ref UST UState
@@ -77,6 +103,7 @@ handleMessage : Ref LSPConf LSPConfiguration
             => Ref MD Metadata
             => Ref ROpts REPLOpts
             => Ref PostS PostSession
+            => Ref Folders FolderStore
             => Core ()
 handleMessage = do
   inputHandle <- gets LSPConf inputHandle
@@ -101,6 +128,10 @@ handleMessage = do
   let Just (JString "2.0") = lookup "jsonrpc" fields
     | _ => do logE Channel "Message has no jsonrpc field"
               sendUnknownResponseMessage (invalidRequest "jsonrpc is not \"2.0\"")
+  -- Determine the target folder for this message (multi-root only).
+  -- `Nothing` means `withFolder` takes the fast path: single-root clients
+  -- or messages without a routable URI see no swap.
+  target <- extractTargetFolder fields
   case lookup "method" fields of
     Just methodJSON => do -- request or notification
       case lookup "id" fields of
@@ -116,7 +147,7 @@ handleMessage = do
             | _ => do logE Channel "Message with method \{show (toJSON method)} has invalid parameters"
                       sendResponseMessage method $ Failure (extend id) (invalidParams "Invalid params for send \{show methodJSON}")
           -- handleRequest can be modified to use a callback if needed
-          result <- catch (handleRequest method params) $ \err => do
+          result <- withFolder target $ catch (handleRequest method params) $ \err => do
             logE Server "Error while handling request: \{show err}"
             resetContext (Virtual Interactive)
             pure $ Left (MkResponseError (Custom 4) (show err) JNull)
@@ -132,7 +163,7 @@ handleMessage = do
           let Just params = fromMaybeJSONParameters method (lookup "params" fields)
             | _ => do logE Channel "Message with method \{show (toJSON method)} has invalid parameters"
                       sendUnknownResponseMessage $ invalidParams "Invalid params for send \{show methodJSON}"
-          catch (handleNotification method params) $ \err => do
+          withFolder target $ catch (handleNotification method params) $ \err => do
             logE Server "Error while handling notification: \{show err}"
             resetContext (Virtual Interactive)
 
@@ -149,55 +180,28 @@ runServer : Ref LSPConf LSPConfiguration
          => Ref MD Metadata
          => Ref ROpts REPLOpts
          => Ref PostS PostSession
+         => Ref Folders FolderStore
          => Core ()
 runServer = handleMessage >> runServer
 
 startServer : IO ()
 startServer =
   coreRun (do l <- newRef LSPConf defaultConfig
-              defs <- initDefs
-              c <- newRef Ctxt defs
-              s <- newRef Syn initSyntax
-              addPrimitives
-              bprefix <- coreLift $ idrisGetEnv "IDRIS2_PREFIX"
-              the (Core ()) $ case bprefix of
-                   Just p => setPrefix p
-                   Nothing => setPrefix yprefix
-              bpath <- coreLift $ idrisGetEnv "IDRIS2_PATH"
-              the (Core ()) $ case bpath of
-                   Just path => do traverseList1_ addExtraDir (map trim (split (==pathSeparator) path))
-                   Nothing => pure ()
-              bdata <- coreLift $ idrisGetEnv "IDRIS2_DATA"
-              the (Core ()) $ case bdata of
-                   Just path => do traverseList1_ addDataDir (map trim (split (==pathSeparator) path))
-                   Nothing => pure ()
-              blibs <- coreLift $ idrisGetEnv "IDRIS2_LIBS"
-              the (Core ()) $ case blibs of
-                   Just path => do traverseList1_ addLibDir (map trim (split (==pathSeparator) path))
-                   Nothing => pure ()
-              pdirs <- coreLift $ idrisGetEnv "IDRIS2_PACKAGE_PATH"
-              the (Core ()) $ case pdirs of
-                   Just path => do traverseList1_ addPackageSearchPath (map trim (split (==pathSeparator) path))
-                   Nothing => pure ()
-              cg <- coreLift $ idrisGetEnv "IDRIS2_CG"
-              the (Core ()) $ case cg of
-                   Just e => case getCG (options defs) e of
-                                  Just cg => setCG cg
-                                  Nothing => throw (InternalError ("Unknown code generator " ++ show e))
-                   Nothing => pure ()
-              addPackageSearchPath !pkgGlobalDirectory
-              addPkgDir "prelude" anyBounds
-              addPkgDir "base" anyBounds
-              addDataDir (prefix_dir (dirs (options defs)) </> ("idris2-" ++ showVersion False Idris.Version.version) </> "support")
-              addLibDir (prefix_dir (dirs (options defs)) </> ("idris2-" ++ showVersion False Idris.Version.version) </> "lib")
               Just cwd <- coreLift $ currentDir
                 | Nothing => throw (InternalError "Can't get current directory")
-              addLibDir cwd
-              -- Set verbosity level to none, i.e. dump (almost) no output to stdout.
-              --                                                vvvvvvv
-              o <- newRef ROpts (Opts.defaultOpts Nothing (REPL NoneLvl) [])
-              u <- newRef UST initUState
-              m <- newRef MD (initMetadata (Virtual Interactive))
+              -- Run the compiler startup path once, against the process cwd.
+              -- Subsequent folders (when withFolder is wired in) will call
+              -- the same factory with their own paths.
+              fs <- initFolderState cwd
+              c <- newRef Ctxt fs.defs
+              u <- newRef UST fs.ust
+              m <- newRef MD fs.md
+              s <- newRef Syn fs.syn
+              o <- newRef ROpts fs.ropts
+              -- Seed the folder store with cwd's state, so it's recognised
+              -- as already-loaded and future withFolder calls for cwd take
+              -- the fast path.
+              f <- newRef Folders (seedFolderStore cwd fs)
               p <- newRef PostS defaultPost
               runServer)
     (\err => fPutStrLn stderr ("CRITICAL UNCAUGHT ERROR " ++ show err) *> exitWith (ExitFailure 1))

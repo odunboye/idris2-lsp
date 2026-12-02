@@ -44,6 +44,11 @@ findRefNamesInTerm (TForce fc x y)        = findRefNamesInTerm y
 findRefNamesInTerm (PrimVal fc c)         = []
 findRefNamesInTerm (Erased fc imp)        = []
 findRefNamesInTerm (TType fc u)           = []
+findRefNamesInTerm (TFix fc _ _)          = []
+findRefNamesInTerm (TLater fc _ _)        = []
+findRefNamesInTerm (TNext fc _ _)         = []
+findRefNamesInTerm (TTickAbs fc _ _)      = []
+findRefNamesInTerm (TTickApp fc _ _)      = []
 
 renderDataTypeInfo : Ref Ctxt Defs
                   => Ref ROpts REPLOpts

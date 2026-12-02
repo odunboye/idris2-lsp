@@ -10,6 +10,7 @@ import Core.Directory
 import Core.InitPrimitives
 import Core.Env
 import Core.Metadata
+import Core.Options
 import Core.UnifyState
 import Data.List
 import Data.List1
@@ -46,8 +47,15 @@ import Language.LSP.Completion.Info
 import Language.LSP.Definition
 import Language.LSP.DocumentHighlight
 import Language.LSP.DocumentSymbol
+import Language.LSP.CallHierarchy
+import Language.LSP.CodeLens
+import Language.LSP.FoldingRange
+import Language.LSP.InlayHint
+import Language.LSP.WorkspaceSymbol
 import Language.LSP.Message
 import Language.LSP.Metavars
+import Language.LSP.References
+import Language.LSP.Rename
 import Language.LSP.SignatureHelp
 import Language.LSP.VirtualDocument
 import Language.LSP.Utils
@@ -59,8 +67,10 @@ import Libraries.Data.Version
 import Libraries.Utils.Path
 import Parser.Unlit
 import Server.Capabilities
+import Server.Formatting
 import Server.Configuration
 import Server.Diagnostics
+import Server.Folders
 import Server.Log
 import Server.QuickFix
 import Server.Response
@@ -349,12 +359,30 @@ handleRequest :
     -> (params : MessageParams method)
     -> Core (Either ResponseError (ResponseResult method))
 
+-- Extract the list of workspace root directories advertised by the client
+-- during initialization.  Prefers `workspaceFolders` (multi-root aware
+-- clients), falls back to `rootUri`, and otherwise leaves the list empty so
+-- the server can still fall back to its own working directory.
+rootsFromInitialize : InitializeParams -> List String
+rootsFromInitialize params =
+  let folders = case params.workspaceFolders of
+                  Just (Here fs) => map (\f => uriPathToSystemPath f.uri.path) fs
+                  _              => []
+      rootUri = case params.rootUri of
+                  Here uri => [uriPathToSystemPath uri.path]
+                  There _  => []
+      explicit = if null folders then rootUri else folders
+   in nub explicit
+
 handleRequest Initialize params = do
   logI Channel "Received initialization request"
   whenJust params.initializationOptions processSettings
 
-  update LSPConf ({ initialized := Just params })
+  let roots = rootsFromInitialize params
+  update LSPConf ({ initialized := Just params, workspaceRoots := roots })
   logI Server "Server initialized and configured"
+  unless (null roots) $
+    logI Server "Workspace roots: \{show roots}"
   pure $ pure $ MkInitializeResult serverCapabilities (Just serverInfo)
 
 handleRequest Shutdown params = do
@@ -413,6 +441,34 @@ handleRequest TextDocumentDocumentHighlight params = whenActiveRequest $ \conf =
     highlights <- documentHighlights params
     pure $ pure $ make highlights
 
+handleRequest TextDocumentReferences params = whenActiveRequest $ \conf => do
+  logI Channel "Received findReferences request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => do logW FindReferences "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
+                 pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    refs <- findReferences params
+    pure $ pure $ make refs
+
+handleRequest TextDocumentPrepareRename params = whenActiveRequest $ \conf => do
+  logI Channel "Received prepareRename request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    Just (range, placeholder) <- prepareRename params
+      | Nothing => pure $ pure $ make MkNull
+    pure $ pure $ make $ MkPrepareRenamePlaceholderResponse { range, placeholder }
+
+handleRequest TextDocumentRename params = whenActiveRequest $ \conf => do
+  logI Channel "Received rename request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => do logW Rename "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
+                 pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    Just edit <- rename params
+      | Nothing => pure $ pure $ make MkNull
+    pure $ pure $ make edit
+
 handleRequest TextDocumentDefinition params = whenActiveRequest $ \conf => do
   logI Channel "Received gotoDefinition request for \{show params.textDocument.uri}"
   False <- isDirty params.textDocument.uri
@@ -420,6 +476,15 @@ handleRequest TextDocumentDefinition params = whenActiveRequest $ \conf => do
                  pure $ pure $ make $ MkNull
   withURI conf params.textDocument.uri Nothing (pure $ pure $ make $ MkNull) $ do
     Just link <- gotoDefinition params
+      | Nothing => pure $ pure $ make MkNull
+    pure $ pure $ make link
+
+handleRequest TextDocumentDeclaration params = whenActiveRequest $ \conf => do
+  logI Channel "Received gotoDeclaration request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    Just link <- gotoDeclaration params
       | Nothing => pure $ pure $ make MkNull
     pure $ pure $ make link
 
@@ -478,11 +543,114 @@ handleRequest TextDocumentDocumentSymbol params = whenActiveRequest $ \conf => d
     documentSymbolData <- documentSymbol params
     pure $ pure $ make documentSymbolData
 
+handleRequest TextDocumentFoldingRange params = whenActiveRequest $ \conf => do
+  logI Channel "Received foldingRange request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => do logW FoldingRange "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
+                 pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    ranges <- foldingRanges params
+    pure $ pure $ make ranges
+
+handleRequest TextDocumentInlayHint params = whenActiveRequest $ \conf => do
+  logI Channel "Received inlayHint request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => do logW InlayHints "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
+                 pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    hints <- inlayHint params
+    pure $ pure $ make hints
+
 handleRequest TextDocumentCodeLens params = whenActiveRequest $ \conf => do
-  -- TODO: still unimplemented, but send empty message to avoid errors
-  -- in clients since it's a common request
-  logW Channel $ "Received an unsupported codeLens request"
-  pure $ pure $ make MkNull
+  logI Channel "Code lens request for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => do logW Channel "\{show params.textDocument.uri} has unsaved changes"
+                 pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    lenses <- codeLens params
+    pure $ pure $ make lenses
+
+handleRequest TextDocumentFormatting params = whenActiveRequest $ \conf => do
+  logI Channel "Formatting request for \{show params.textDocument.uri}"
+  src <- do Just (_, content) <- gets LSPConf (lookup params.textDocument.uri . virtualDocuments)
+              | Nothing => getSource
+            pure content
+  let ops  = [unpack "$"]
+  let result = formatIdrisSource True True True ops params.options src False
+  let edits : List TextEdit = computeEdits src result
+  logI Channel "Formatting: \{show (length edits)} edits (of \{show (length (lines src))} lines)"
+  case edits of
+    [] => pure $ pure $ make MkNull  -- no changes
+    _  => pure $ pure $ make edits
+
+handleRequest TextDocumentRangeFormatting params = whenActiveRequest $ \conf => do
+  logI Channel "Range formatting request for \{show params.textDocument.uri}"
+  src <- do Just (_, content) <- gets LSPConf (lookup params.textDocument.uri . virtualDocuments)
+              | Nothing => getSource
+            pure content
+  let allLines = lines src
+  let startLine = cast {to = Nat} params.range.start.line
+  let endLine   = cast {to = Nat} params.range.end.line
+  let selected  = take (S endLine `minus` startLine) (drop startLine allLines)
+  let original  = unlines selected
+  let ops  = [unpack "$"]
+  let result = formatIdrisSourceRange True ops params.options original False
+  let edits : List TextEdit = computeEdits original result
+  case edits of
+    [] => pure $ pure $ make MkNull
+    _  => do
+      -- Offset ranges to the start of the selection
+      let offsetEdits = map (\(MkTextEdit rng txt) =>
+            MkTextEdit { range = MkRange
+              (MkPosition (rng.start.line + params.range.start.line) rng.start.character)
+              (MkPosition (rng.end.line + params.range.start.line) rng.end.character)
+            , newText = txt }) edits
+      pure $ pure $ make offsetEdits
+
+handleRequest TextDocumentOnTypeFormatting params = whenActiveRequest $ \conf => do
+  logI Channel "OnType formatting at \{show params.position}"
+  src <- do Just (_, content) <- gets LSPConf (lookup params.textDocument.uri . virtualDocuments)
+              | Nothing => getSource
+            pure content
+  let allLines = lines src
+  let lineIdx = cast {to = Nat} params.position.line
+  let ops  = [unpack "$"]
+  case elemAt allLines lineIdx of
+    Nothing => pure $ pure $ make MkNull
+    Just ln => do
+      let opts = MkFormattingOptions
+            { tabSize = params.options.tabSize
+            , insertSpaces = params.options.insertSpaces
+            , trimTrailingWhitespace = params.options.trimTrailingWhitespace
+            , insertFinalNewline = Nothing
+            , trimFinalNewlines = Nothing
+            , other = [] }
+      let formatted = transformLine True ops opts ln
+      let edit = MkTextEdit
+            { range = MkRange (MkPosition params.position.line 0)
+                              (MkPosition params.position.line (cast (length ln)))
+            , newText = formatted }
+      let edits : List TextEdit = [edit]
+      pure $ pure $ make edits
+
+handleRequest TextDocumentPrepareCallHierarchy params = whenActiveRequest $ \conf => do
+  logI Channel "PrepareCallHierarchy for \{show params.textDocument.uri}"
+  False <- isDirty params.textDocument.uri
+    | True => do logW Channel "\{show params.textDocument.uri} has unsaved changes"
+                 pure $ pure $ make MkNull
+  withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
+    items <- prepareCallHierarchy params
+    pure $ pure $ make items
+
+handleRequest CallHierarchyIncomingCalls params = whenActiveRequest $ \conf => do
+  logI Channel "IncomingCalls for \{params.item.name}"
+  incoming <- incomingCalls params
+  pure $ pure $ make incoming
+
+handleRequest CallHierarchyOutgoingCalls params = whenActiveRequest $ \conf => do
+  logI Channel "OutgoingCalls for \{params.item.name}"
+  outgoing <- outgoingCalls params
+  pure $ pure $ make outgoing
 
 handleRequest TextDocumentCompletion params = whenActiveRequest $ \conf => do
   logW Channel $ "Received an completion request for \{show params.textDocument.uri}"
@@ -544,6 +712,11 @@ handleRequest WorkspaceExecuteCommand (MkExecuteCommandParams _ "browseNamespace
     | Nothing => pure $ Left (invalidParams "Expected String")
   names <- browseNamespaceCmd params
   pure $ Right (toJSON names)
+handleRequest WorkspaceSymbol params = whenActiveRequest $ \conf => do
+  logI Channel "Received workspaceSymbol request for \{show params.query}"
+  symbols <- workspaceSymbol params
+  pure $ pure $ make symbols
+
 handleRequest method params = whenActiveRequest $ \conf => do
     logW Channel $ "Received a not supported \{show (toJSON method)} request"
     pure $ Left methodNotFound
@@ -556,6 +729,7 @@ handleNotification : Ref LSPConf LSPConfiguration
                   => Ref MD Metadata
                   => Ref ROpts REPLOpts
                   => Ref PostS PostSession
+                  => Ref Folders FolderStore
                   => (method : Method Client Notification)
                   -> (params : MessageParams method)
                   -> Core ()
@@ -616,6 +790,36 @@ handleNotification TextDocumentDidClose params = whenActiveNotification $ \conf 
                   , virtualDocuments $= delete params.textDocument.uri
                   })
   logI Server $ "File \{show params.textDocument.uri} closed"
+
+handleNotification WorkspaceDidChangeWorkspaceFolders params = whenActiveNotification $ \conf => do
+  logI Channel "Received didChangeWorkspaceFolders notification"
+  let addedPaths   = map (\f => uriPathToSystemPath f.uri.path) params.event.added
+  let removedPaths = map (\f => uriPathToSystemPath f.uri.path) params.event.removed
+  existing <- gets LSPConf workspaceRoots
+  let updated = nub $ filter (\r => not (r `elem` removedPaths)) existing ++ addedPaths
+  update LSPConf ({ workspaceRoots := updated })
+  logI Server "Workspace roots updated: \{show updated}"
+  -- Drop cached per-folder state for removed folders so memory doesn't
+  -- grow unbounded on folder churn.  If the removed folder was the
+  -- default, pick a new default from whichever root is still present.
+  store <- get Folders
+  let states'     = foldl (\m, r => delete r m) store.states removedPaths
+  let defaultGone = maybe False (\d => d `elem` removedPaths) store.defaultFolder
+  let newDefault  : Maybe String
+                  = if defaultGone
+                       then case updated of
+                              []       => Nothing
+                              (r :: _) => Just r
+                       else store.defaultFolder
+  -- If the current folder was removed, null it out; the next withFolder
+  -- call will fall back to defaultFolder (or run body unswapped if none).
+  let currentGone = maybe False (\c => c `elem` removedPaths) store.currentFolder
+  let newCurrent  : Maybe String
+                  = if currentGone then Nothing else store.currentFolder
+  put Folders ({ states := states'
+               , defaultFolder := newDefault
+               , currentFolder := newCurrent
+               } store)
 
 handleNotification method params = whenActiveNotification $ \conf =>
   logW Channel "Received unhandled notification for method \{stringify $ toJSON method}"

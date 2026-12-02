@@ -11,7 +11,7 @@ pack install-app idris2-lsp
 ## Manual Installation
 ```bash
 # If you already have idris2, uninstall idris2 unless you installed it from source
-git clone https://github.com/idris-community/idris2-lsp.git # Clone this repository
+git clone https://github.com/odunboye/idris2-lsp.git
 cd idris2-lsp
 git submodule update --init Idris2 # Get the associated Idris commit
 cd Idris2 # Change into the Idris2 directory
@@ -42,7 +42,10 @@ Refer to the [project wiki](https://github.com/idris-community/idris2-lsp/wiki) 
 ## Compile
 To compile `idris2-lsp` you need a working installation of the Idris2 compiler (available [here](https://github.com/idris-lang/Idris2)) and you also need the `idris2api` package. See the [install guide](https://github.com/idris-lang/Idris2/blob/master/INSTALL.md) how to build the `idris2api` package.
 
-**NOTE: The version of the Idris2 compiler available as submodule is the only tested version, we will try to keep in sync with the latest master. For specific releases of the compiler refer to the branches with the same name as the release.**
+The compiler submodule pins the Idris2 fork that supplies binding-site metadata
+for navigation and safe local rename. Use it with the pinned LSP-lib submodule.
+Merge updates from the upstream LSP branch normally and check the compiler and
+LSP-lib pins before advancing them. The protocol regression suite requires Python 3.
 
 ## Install
 Run `make install` to install the server, by default it will be placed in the same default directory of the Idris2 compiler, i.e. `~/.idris2/bin`.
@@ -83,3 +86,18 @@ The following table specifies the list of keys that enable each code actions. A 
 ## Examples
 
 Some examples can be found in the `test/lsp/example` directory. Many of the existing functionality still needs to be documented.
+
+## Neovim toolchain smoke test
+
+Using a Neovim configuration that provides `:IdrisToolchainInfo`, copy
+`tests/neovim-demo.idr` into two temporary Idris packages as `Demo.idr`.
+Configure one package to use the fork toolchain and the other to use the upstream
+toolchain. Install both language servers through their respective Pack configurations.
+Set `IDRIS_SMOKE_FORK_FILE` and `IDRIS_SMOKE_UPSTREAM_FILE` to the two source paths.
+Set `IDRIS_SMOKE_FORK_SERVER` and `IDRIS_SMOKE_UPSTREAM_SERVER` to the expected LSP
+versions, and `IDRIS_SMOKE_FORK_COMPILER` and `IDRIS_SMOKE_UPSTREAM_COMPILER` to the
+expected Idris versions, including their revision suffixes.
+
+```sh
+nvim --headless -i NONE -n '+luafile tests/neovim-toolchains.lua'
+```

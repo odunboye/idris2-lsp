@@ -7,6 +7,7 @@ import Test.Golden
 allTests : TestPool
 allTests = MkTestPool "Messages" [] Nothing
   [ "messages001"
+  , "navigation"
   ]
 
 main : IO ()

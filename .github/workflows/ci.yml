@@ -37,7 +37,8 @@ jobs:
       - name: Install build dependencies
         if: steps.cache-idris2-with-api.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get install -y chezscheme
+          sudo apt-get update
+          sudo apt-get install -y chezscheme libgmp-dev libffi-dev
           echo "$HOME/.idris2/bin" >> $GITHUB_PATH
       - name: Build Idris2 with API
         if: steps.cache-idris2-with-api.outputs.cache-hit != 'true'
@@ -70,7 +71,8 @@ jobs:
           path: ~/.idris2/
       - name: Install build dependencies
         run: |
-          sudo apt-get install -y chezscheme
+          sudo apt-get update
+          sudo apt-get install -y chezscheme python3
           echo "$HOME/.idris2/bin" >> $GITHUB_PATH
           chmod +x $HOME/.idris2/bin/idris2 $HOME/.idris2/bin/idris2_app/*
       - name: Get LSP-lib submodule

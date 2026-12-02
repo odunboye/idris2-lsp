@@ -51,7 +51,7 @@ buildDocumentSymbol n = do
     | _ => pure Nothing
   Just loc <- mkLocation def.location
     | _ => pure Nothing
-  let isDeprecated = Deprecate `elem` def.flags
+  let isDeprecated = any (\case Deprecate _ => True; _ => False) def.flags
   let kind = case def.definition of
                   (PMDef {}) => Function
                   (ExternDef {}) => Function

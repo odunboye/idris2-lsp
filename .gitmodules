@@ -1,7 +1,7 @@
 [submodule "Idris2"]
 	path = Idris2
-	url = https://github.com/idris-lang/Idris2
+	url = https://github.com/odunboye/Idris2.git
 
 [submodule "LSP-lib"]
 	path = LSP-lib
-	url = https://github.com/idris-community/LSP-lib
+	url = https://github.com/odunboye/LSP-lib.git

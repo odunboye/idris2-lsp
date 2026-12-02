@@ -28,10 +28,13 @@ data Topic
   | DocumentHighlight
   | DocumentSymbol
   | ExprSearch
+  | FindReferences
+  | FoldingRange
   | GenerateDef
   | GenerateDefNext
   | GotoDefinition
   | Hover
+  | InlayHints
   | Intro
   | MakeCase
   | MakeLemma
@@ -39,9 +42,11 @@ data Topic
   | Metavars
   | QuickFix
   | RefineHole
+  | Rename
   | SemanticTokens
   | Server
   | SignatureHelp
+  | WorkspaceSymbol
 
 export
 Show Topic where
@@ -56,10 +61,13 @@ Show Topic where
   show DocumentHighlight = "Request.DocumentHighlight"
   show DocumentSymbol = "Request.DocumentSymbol"
   show ExprSearch = "Request.CodeAction.ExprSearch"
+  show FindReferences = "Request.FindReferences"
+  show FoldingRange  = "Request.FoldingRange"
   show GenerateDef = "Request.CodeAction.GenerateDef"
   show GenerateDefNext = "Request.CodeAction.GenerateDefNext"
   show GotoDefinition = "Request.GotoDefinition"
   show Hover = "Request.Hover"
+  show InlayHints = "Request.InlayHint"
   show Intro = "Request.CodeAction.Intro"
   show MakeCase = "Request.CodeAction.MakeCase"
   show MakeLemma = "Request.CodeAction.MakeLemma"
@@ -67,9 +75,11 @@ Show Topic where
   show Metavars = "Request.Command.Metavars"
   show QuickFix = "Request.CodeAction.QuickFix"
   show RefineHole = "Request.CodeAction.RefineHole"
+  show Rename = "Request.Rename"
   show SemanticTokens = "Notification.SemanticTokens"
   show Server = "Server"
   show SignatureHelp = "Request.SignatureHelp"
+  show WorkspaceSymbol = "Request.WorkspaceSymbol"
 
 ||| Logs a string with the provided severity level.
 export
