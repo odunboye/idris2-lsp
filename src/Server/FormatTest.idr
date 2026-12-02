@@ -1,7 +1,8 @@
 module Server.FormatTest
 
 import Language.LSP.Message.DocumentFormatting
-import Server.ProcessMessage
+import Server.Formatting
+import System
 
 defaultOpts : FormattingOptions
 defaultOpts = MkFormattingOptions
@@ -9,7 +10,7 @@ defaultOpts = MkFormattingOptions
   , insertSpaces = True
   , trimTrailingWhitespace = Just True
   , insertFinalNewline = Just True
-  , trimFinalNewlines = Nothing
+  , trimFinalNewlines = Just True
   , other = []
   }
 
@@ -21,6 +22,7 @@ check name expected got =
        putStrLn "FAIL \{name}"
        putStrLn "  expected: \{show expected}"
        putStrLn "  got:      \{show got}"
+       exitFailure
 
 defaultOps : List (List Char)
 defaultOps = [unpack "$"]
@@ -368,8 +370,8 @@ main = do
     (fmtOps arithmeticOps "path = a </> b\n")
 
   section "Comment spacing"
-  check "adds space after -- in comment"
-    "foo -- a comment\n"
+  check "preserves inline comment text"
+    "foo --a comment\n"
     (fmt "foo --a comment\n")
   check "does not modify already-spaced comment"
     "foo -- a comment\n"
@@ -526,32 +528,32 @@ main = do
   check "does not mangle = inside string"
     "x = \"a=b\"\n"
     (fmt "x = \"a=b\"\n")
-  check "aligns mixed-length clauses"
-    "f 1         = \"one\"\nf 2         = \"two\"\nf something = \"other\"\n"
+  check "preserves clauses containing literals"
+    "f 1 = \"one\"\nf 2 = \"two\"\nf something = \"other\"\n"
     (fmt "f 1 = \"one\"\nf 2 = \"two\"\nf something = \"other\"\n")
 
   section "Record field = alignment"
   check "aligns two fields"
-    "  { field1    = val1\n  , longField = val2\n"
-    (fmt "  { field1 = val1\n  , longField = val2\n")
+    "  { field1    = val1\n  , longField = val2\n  }\n"
+    (fmt "  { field1 = val1\n  , longField = val2\n  }\n")
   check "aligns three fields"
-    "  { a   = 1\n  , bb  = 2\n  , ccc = 3\n"
-    (fmt "  { a = 1\n  , bb = 2\n  , ccc = 3\n")
+    "  { a   = 1\n  , bb  = 2\n  , ccc = 3\n  }\n"
+    (fmt "  { a = 1\n  , bb = 2\n  , ccc = 3\n  }\n")
   check "already aligned is unchanged"
-    "  { field1    = val1\n  , longField = val2\n"
-    (fmt "  { field1    = val1\n  , longField = val2\n")
+    "  { field1    = val1\n  , longField = val2\n  }\n"
+    (fmt "  { field1    = val1\n  , longField = val2\n  }\n")
   check "single field not padded"
-    "  { field = val\n"
-    (fmt "  { field = val\n")
+    "  { field = val\n  }\n"
+    (fmt "  { field = val\n  }\n")
   check "does not mangle == in record field"
-    "  { field = (a == b)\n"
-    (fmt "  { field = (a == b)\n")
+    "  { field = (a == b)\n  }\n"
+    (fmt "  { field = (a == b)\n  }\n")
   check "does not mangle => in record field"
-    "  { field = (\\x => x)\n"
-    (fmt "  { field = (\\x => x)\n")
+    "  { field = (\\x => x)\n  }\n"
+    (fmt "  { field = (\\x => x)\n  }\n")
   check "does not align across blank line"
-    "  { field = val\n\n  , other = 2\n"
-    (fmt "  { field = val\n\n  , other = 2\n")
+    "  { field = val\n\n  , other = 2\n  }\n"
+    (fmt "  { field = val\n\n  , other = 2\n  }\n")
   check "does not align single-line record"
     "{ field = val }\n"
     (fmt "{ field = val }\n")

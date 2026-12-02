@@ -7,6 +7,11 @@ import Data.List
 import Data.Maybe
 import Data.Nat
 import Data.String
+import Data.SortedSet
+import Server.DocumentText
+import Parser.Lexer.Source as IdrisLexer
+import Libraries.Text.Lexer.Tokenizer
+
 
 -- ==========================================================================
 -- Line record: pre-computed data to avoid repeated pack/unpack in transforms.
@@ -952,59 +957,6 @@ commaSpace (',' :: c :: rest) =
      else ',' :: c :: commaSpace rest
 commaSpace (c :: rest) = c :: commaSpace rest
 
--- Ensure spaces around `:` in type annotations (not ::, not :=)
-colonSpace : List Char -> List Char
-colonSpace cs =
-  let ws = takeWhile isSpace cs
-      body = drop (length ws) cs
-   in ws ++ go False body
-  where
-    go : Bool -> List Char -> List Char
-    go _    []                            = []
-    go _    ('\\' :: c :: rest)           = '\\' :: c :: go False rest
-    go False ('"' :: rest)                = '"' :: go True rest
-    go True  ('"' :: rest)                = '"' :: go False rest
-    go True  (c :: rest)                  = c :: go True rest
-    go False (':' :: ':' :: rest)          = ':' :: ':' :: go False rest
-    go False (':' :: '=' :: rest)          = ':' :: '=' :: go False rest
-    go False (' ' :: ':' :: ' ' :: rest)   = ' ' :: ':' :: ' ' :: go False rest
-    go False (' ' :: ':' :: rest)          =
-      case rest of
-        (c :: _) => if isAlphaNum c || c == '(' || c == '{' || c == '['
-                       then ' ' :: ':' :: ' ' :: go False rest
-                       else ' ' :: ':' :: go False rest
-        _ => ' ' :: ':' :: go False rest
-    go False (c :: ':' :: ' ' :: rest)     =
-      if isAlphaNum c || c == ')' || c == '}' || c == ']'
-         then c :: ' ' :: ':' :: ' ' :: go False rest
-         else c :: ':' :: ' ' :: go False rest
-    go False (c :: rest)                  = c :: go False rest
-
--- Ensure spaces around `->` and `=>`
-arrowSpace : List Char -> List Char
-arrowSpace [] = []
-arrowSpace ('\\' :: c :: rest) = '\\' :: c :: arrowSpace rest
-arrowSpace ('"' :: rest) = '"' :: goStr rest
-  where
-    goStr : List Char -> List Char
-    goStr [] = []
-    goStr ('\\' :: c :: cs) = '\\' :: c :: goStr cs
-    goStr ('"' :: cs) = '"' :: arrowSpace cs
-    goStr (c :: cs) = c :: goStr cs
-arrowSpace ('-' :: '-' :: rest) = '-' :: '-' :: rest  -- comment, stop
-arrowSpace (' ' :: '-' :: '>' :: ' ' :: rest) = ' ' :: '-' :: '>' :: ' ' :: arrowSpace rest
-arrowSpace ('-' :: '>' :: rest) =
-  case rest of
-    (' ' :: _) => ' ' :: '-' :: '>' :: arrowSpace rest
-    _          => ' ' :: '-' :: '>' :: ' ' :: arrowSpace rest
-arrowSpace (' ' :: '=' :: '>' :: ' ' :: rest) = ' ' :: '=' :: '>' :: ' ' :: arrowSpace rest
-arrowSpace ('=' :: '>' :: rest) =
-  case rest of
-    (' ' :: _) => ' ' :: '=' :: '>' :: arrowSpace rest
-    _          => ' ' :: '=' :: '>' :: ' ' :: arrowSpace rest
-arrowSpace (c :: rest) = c :: arrowSpace rest
-
--- Ensure spaces around `{` and `}`
 braceSpace : List Char -> List Char
 braceSpace [] = []
 braceSpace ('\\' :: c :: rest) = '\\' :: c :: braceSpace rest
@@ -1018,7 +970,7 @@ braceSpace ('"' :: rest) = '"' :: goStr rest
 braceSpace ('{' :: '}' :: rest) = '{' :: '}' :: braceSpace rest  -- empty braces
 braceSpace ('{' :: ' ' :: rest) = '{' :: ' ' :: braceSpace rest
 braceSpace ('{' :: c :: rest) =
-  if c /= '-' then '{' :: ' ' :: c :: braceSpace rest  -- {- is a block comment
+  if c /= '-' then '{' :: ' ' :: braceSpace (c :: rest)  -- {- is a block comment
                else '{' :: c :: braceSpace rest
 braceSpace (' ' :: '}' :: rest) = ' ' :: '}' :: braceSpace rest
 braceSpace (c :: '}' :: rest) =
@@ -1026,53 +978,30 @@ braceSpace (c :: '}' :: rest) =
                      else c :: '}' :: braceSpace rest
 braceSpace (c :: rest) = c :: braceSpace rest
 
--- Ensure space after `--` comment start (but not `---` dividers)
-commentSpace : List Char -> List Char
-commentSpace cs =
-  let ws = takeWhile isSpace cs
-      body = drop (length ws) cs
-   in ws ++ go body
-  where
-    go : List Char -> List Char
-    go ('-' :: '-' :: '-' :: rest) = '-' :: '-' :: '-' :: rest  -- divider
-    go ('-' :: '-' :: ' ' :: rest) = '-' :: '-' :: ' ' :: rest  -- already spaced
-    go ('-' :: '-' :: c :: rest) =
-      if c == '|' then '-' :: '-' :: c :: rest  -- doc comment `--|`
-                  else '-' :: '-' :: ' ' :: c :: rest
-    go cs = cs
-
--- Apply configurable operator spacing for operators in the ops list
+-- Treat an entire symbolic run as one operator. A configured operator such
+-- as "$" must never rewrite a longer name such as "<$>" or "$>".
 operatorSpace : List (List Char) -> List Char -> List Char
 operatorSpace ops cs =
-  let ws = takeWhile isSpace cs
-      body = drop (length ws) cs
-   in ws ++ go False body
+  let (indent, body) = span isSpace cs
+   in indent ++ go Nothing body
   where
-    matchOp : List (List Char) -> List Char -> Maybe (List Char, List Char)
-    matchOp [] _ = Nothing
-    matchOp (op :: rest) chars =
-      if charsStartsWith op chars
-         then Just (op, drop (length op) chars)
-         else matchOp rest chars
+    go : Maybe Char -> List Char -> List Char
+    go _ [] = []
+    go prev (c :: rest) =
+      if isSymChar c then
+        let (tail, after) = span isSymChar rest
+            op = c :: tail
+            beforeSpace = maybe False (\p => not (isSpace p || elem p ['(', '[', '{'])) prev
+            afterSpace = maybe False (\n => not (isSpace n || elem n [')', ']', '}', ',', ';'])) (head' after)
+            formatted = if elem op ops then
+                          (if beforeSpace then [' '] else []) ++ op ++
+                          (if afterSpace then [' '] else [])
+                        else op
+         in formatted ++ go (Just (foldl (\_, next => next) c tail)) after
+      else c :: go (Just c) rest
 
-    go : Bool -> List Char -> List Char
-    go _    []                           = []
-    go _    ('\\' :: c :: rest)          = '\\' :: c :: go False rest
-    go False ('"' :: rest)               = '"' :: go True rest
-    go True  ('"' :: rest)               = '"' :: go False rest
-    go True  (c :: rest)                 = c :: go True rest
-    go False ('-' :: '-' :: rest)         = '-' :: '-' :: rest  -- comment
-    go False chars =
-      case matchOp ops chars of
-        Just (op, after) =>
-          let pre  = ' '
-              post = case after of
-                       (' ' :: _) => op ++ go False after
-                       _          => op ++ [' '] ++ go False after
-           in pre :: post
-        Nothing => case chars of
-                     (c :: rest) => c :: go False rest
-                     _ => []
+standardOps : List (List Char)
+standardOps = map unpack [":", "=", "==", "/=", ":=", "||", "&&", "++", "<-", "->", "=>"]
 
 -- Remove trailing commas in record-like contexts: `, }` -> ` }`
 removeTrailingComma : List Char -> List Char
@@ -1117,80 +1046,155 @@ transformLine True  ops opts s =
          then pack cs2  -- Comments: only safe transforms
          else
            -- Code transforms: spacing normalization
-           let cs3   = collapseInteriorSpaces cs2
-               cs4   = commaSpace cs3
-               cs5   = colonSpace cs4
-               cs6   = arrowSpace cs5
-               cs7   = braceSpace cs6
-               cs8   = commentSpace cs7
-               cs9   = operatorSpace ops cs8
-               cs10  = removeTrailingComma cs9
-            in pack cs10
+           let collapsed = collapseInteriorSpaces cs2
+               commas = commaSpace collapsed
+               braces = braceSpace commas
+               operators = operatorSpace (standardOps ++ ops) braces
+            in pack (removeTrailingComma operators)
 
--- Detect literate Idris code lines (between ```idris and ```)
-isLiterateCode : String -> Bool
-isLiterateCode s = isPrefixOf "> " (ltrim s)
+protectedLines : String -> Maybe (SortedSet Int)
+protectedLines src = case IdrisLexer.lex (concatMap lexerLine (sourceLines src)) of
+  Left _ => Nothing
+  Right (comments, tokens) => collect [] (foldl addBounds empty (map bounds comments)) tokens
+  where
+    lexerLine : (String, String) -> String
+    lexerLine (text, ending) = if ending == "" then text else text ++ "\n"
 
--- ==========================================================================
--- Top-level entry points (pure String -> String)
--- ==========================================================================
+    addBounds : SortedSet Int -> Bounds -> SortedSet Int
+    addBounds acc b = foldl (flip insert) acc [b.startLine .. b.endLine]
 
-||| Format an entire Idris source file.
-||| @doPerLine    — apply per-line transforms (spacing, trimming)
-||| @doStructural — apply structural normalization (blank lines, imports, sig+def)
-||| @doAlignment  — apply alignment (case arms, def =, record fields)
-||| @ops          — operator chars to space (e.g. [unpack "$"])
-||| @opts         — LSP FormattingOptions (tabSize, insertSpaces, etc.)
-||| @src          — the full source text
-||| @literate     — whether this is a literate Idris file
+    collect : List Bounds -> SortedSet Int -> List (WithBounds Token) -> Maybe (SortedSet Int)
+    collect [] acc [] = Just acc
+    collect (_ :: _) _ [] = Nothing
+    collect stack acc (tok :: toks) = case tok.val of
+      StringBegin _ _ => collect (tok.bounds :: stack) acc toks
+      StringEnd => case stack of
+        [] => Nothing
+        start :: rest => collect rest (addBounds acc (union start tok.bounds)) toks
+      CharLit _ => collect stack (addBounds acc tok.bounds) toks
+      DocComment _ => collect stack (addBounds acc tok.bounds) toks
+      CGDirective _ => collect stack (addBounds acc tok.bounds) toks
+      Unrecognised _ => Nothing
+      _ => collect stack acc toks
+
+protectedText : SortedSet Int -> List (String, String) -> List String
+protectedText protected ls =
+  map (fst . snd) $ filter (\(i, _) => contains i protected) $
+    zip [0 .. cast (length ls)] ls
+
+formatCodeLine : Bool -> List (List Char) -> FormattingOptions
+              -> SortedSet Int -> Int -> String -> String
+formatCodeLine enabled ops opts protected line text =
+  if contains line protected then text else transformLine enabled ops opts text
+
+trailingEndings : List (String, String) -> List String
+trailingEndings ls = case reverse ls of
+  ("", "") :: rest => go rest
+  _ => []
+  where
+    go : List (String, String) -> List String
+    go [] = []
+    go (("", ending) :: rest) = ending :: go rest
+    go ((_, ending) :: _) = [ending]
+
+endingOptions : FormattingOptions -> String -> String -> String
+endingOptions opts eol src =
+  case trailingEndings (sourceLines src) of
+    [] => if opts.insertFinalNewline == Just True then src ++ eol else src
+    _ :: extra =>
+      if opts.trimFinalNewlines == Just True
+        then let chars = unpack src
+                 count = sum (map (length . unpack) extra)
+              in pack (take (minus (length chars) count) chars)
+        else src
+
 export
 formatIdrisSource : (doPerLine : Bool) -> (doStructural : Bool) -> (doAlignment : Bool)
                  -> List (List Char) -> FormattingOptions -> String -> (literate : Bool) -> String
-formatIdrisSource doPerLine doStructural doAlignment ops opts src literate =
-  let srcLines     = lines src
-      perLined     = map (transformLine doPerLine ops opts) srcLines
-      structured   = normalizeStructure doStructural doAlignment perLined
-      result       = unlines structured
-      withNewline  = case opts.insertFinalNewline of
-                       Just True => if isSuffixOf "\n" result then result
-                                    else result ++ "\n"
-                       _         => result
-   in withNewline
+formatIdrisSource perLine structural alignment ops opts src literate =
+  if literate then src else case protectedLines src of
+    Nothing => src
+    Just protected =>
+      let ls = sourceLines src
+          endings = filter (/= "") (map snd ls)
+          eol = fromMaybe "\n" (head' endings)
+          transformed = zipWith (\i, (text, ending) =>
+                           (formatCodeLine perLine ops opts protected i text, ending))
+                         [0 .. cast (length ls)] ls
+          lineResult = concatMap (uncurry (++)) transformed
+          body = dropWhileEnd ((== "") . fst) transformed
+          structured = normalizeStructure structural alignment (map fst body)
+          candidate = if all (== eol) endings && (structural || alignment)
+                        then concat (intersperse eol (dropWhileEnd ((== "") . trim) structured)) ++
+                             concat (reverse (trailingEndings transformed))
+                        else lineResult
+          safe = case protectedLines candidate of
+            Just after => if protectedText protected ls == protectedText after (sourceLines candidate)
+                            then candidate else lineResult
+            Nothing => lineResult
+       in endingOptions opts eol safe
 
-||| Format with per-line transforms only (no structural changes).
-||| Used for range formatting and on-type formatting.
 export
 formatIdrisSourceRange : (doPerLine : Bool) -> List (List Char) -> FormattingOptions
                       -> String -> (literate : Bool) -> String
-formatIdrisSourceRange doPerLine ops opts src literate =
-  formatIdrisSource doPerLine False False ops opts src literate
+formatIdrisSourceRange perLine ops opts src literate =
+  formatIdrisSource perLine False False ops opts src literate
 
-||| Compute minimal line-level TextEdits between original and formatted source.
-||| Only emits edits for lines that actually changed, avoiding whole-file replacement.
+commonPrefix : List Char -> List Char -> List Char
+commonPrefix (x :: xs) (y :: ys) = if x == y then x :: commonPrefix xs ys else []
+commonPrefix _ _ = []
+
+-- Use a valid EOF coordinate even when the original has no final newline.
 export
 computeEdits : String -> String -> List TextEdit
 computeEdits original formatted =
-  let origLines = lines original
-      fmtLines  = lines formatted
-   in diffLines 0 origLines fmtLines
-  where
-    diffLines : Int -> List String -> List String -> List TextEdit
-    -- Both exhausted: done
-    diffLines _ [] [] = []
-    -- Extra formatted lines at the end: insert them
-    diffLines ln [] fmts =
-      [MkTextEdit { range = MkRange (MkPosition ln 0) (MkPosition ln 0)
-                  , newText = unlines fmts }]
-    -- Extra original lines at the end: delete them
-    diffLines ln origs [] =
-      [MkTextEdit { range = MkRange (MkPosition ln 0)
-                                    (MkPosition (ln + cast (length origs)) 0)
-                  , newText = "" }]
-    -- Both have lines: compare
-    diffLines ln (o :: os) (f :: fs) =
-      if o == f
-         then diffLines (ln + 1) os fs
-         else MkTextEdit { range = MkRange (MkPosition ln 0)
-                                           (MkPosition (ln + 1) 0)
-                         , newText = f ++ "\n" }
-              :: diffLines (ln + 1) os fs
+  if original == formatted then [] else
+    let ls = sourceLines original
+        line = foldl (\_, (text, _) => text) "" ls
+        eof = MkPosition (cast (length ls) - 1) (utf16Length (unpack line))
+     in [MkTextEdit (MkRange (MkPosition 0 0) eof) formatted]
+
+lineEdit : Int -> String -> String -> Maybe TextEdit
+lineEdit line before after =
+  if before == after then Nothing else
+    let old = unpack before
+        new = unpack after
+        sharedStart = commonPrefix old new
+        oldRest = drop (length sharedStart) old
+        newRest = drop (length sharedStart) new
+        suffix = commonPrefix (reverse oldRest) (reverse newRest)
+        start = MkPosition line (utf16Length sharedStart)
+        end = MkPosition line (utf16Length old - utf16Length suffix)
+     in Just $ MkTextEdit (MkRange start end) (pack (take (minus (length newRest) (length suffix)) newRest))
+
+export
+formatRangeEdits : List (List Char) -> FormattingOptions -> String -> Range -> List TextEdit
+formatRangeEdits ops opts src range =
+  let ls = sourceLines src in
+  if not (validPosition ls range.start && validPosition ls range.end) then [] else
+  case protectedLines src of
+    Nothing => []
+    Just protected =>
+      let selected = take (cast (max 0 (range.end.line - range.start.line + 1))) $
+                       drop (cast range.start.line) ls
+          edits = zipWith (\line, (text, _) =>
+                    lineEdit line text (formatCodeLine True ops opts protected line text))
+                    [range.start.line .. range.end.line] selected
+       in filter (\edit =>
+            (range.start.line, range.start.character) <=
+              (edit.range.start.line, edit.range.start.character) &&
+            (edit.range.end.line, edit.range.end.character) <=
+              (range.end.line, range.end.character) &&
+            (edit.range.start.line, edit.range.start.character) <
+              (range.end.line, range.end.character)) (catMaybes edits)
+
+export
+formatOnTypeEdits : List (List Char) -> FormattingOptions -> String -> Position -> Char
+                 -> List TextEdit
+formatOnTypeEdits ops opts src pos ch = fromMaybe [] $ do
+  let ls = sourceLines src
+  True <- pure (validPosition ls pos) | False => Nothing
+  let line = if ch == '\n' && pos.line > 0 then pos.line - 1 else pos.line
+  (text, _) <- lineAt line ls
+  protected <- protectedLines src
+  pure $ maybe [] pure $ lineEdit line text (formatCodeLine True ops opts protected line text)

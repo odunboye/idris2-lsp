@@ -7,7 +7,7 @@ import Data.List
 import Data.List1
 import Data.String
 import Language.LSP.Message.DocumentFormatting
-import Server.ProcessMessage
+import Server.Formatting
 import System
 import System.File
 

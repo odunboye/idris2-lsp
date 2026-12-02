@@ -57,7 +57,6 @@ import Language.LSP.Metavars
 import Language.LSP.References
 import Language.LSP.Rename
 import Language.LSP.SignatureHelp
-import Language.LSP.VirtualDocument
 import Language.LSP.Utils
 import Language.LSP.Severity
 import Libraries.Data.List.Extra
@@ -67,6 +66,7 @@ import Libraries.Data.Version
 import Libraries.Utils.Path
 import Parser.Unlit
 import Server.Capabilities
+import Server.DocumentText
 import Server.Formatting
 import Server.Configuration
 import Server.Diagnostics
@@ -237,8 +237,9 @@ loadURI conf uri version = do
     | Left err => do let msg = "Cannot read file at \{show uri}"
                      logE Server msg
                      pure $ Left msg
-  update LSPConf ({ virtualDocuments $= insert uri (fromMaybe 0 version, res ++ "\n") })
-  --     A hack to solve some interesting edge-cases around missing newlines ^^^^^^^
+  -- Requests that reload compiler state must preserve the editor's snapshot.
+  unless !(gets LSPConf (contains uri . synchronizedDocuments)) $
+    update LSPConf ({ virtualDocuments $= insert uri (fromMaybe 0 version, res) })
   setSource res
   errs <- catch
             (buildDeps fname)
@@ -345,6 +346,15 @@ whenNotShutdownNotification k =
 ||| whenInitializedNotification + whenNotShutdownNotification
 whenActiveNotification : Ref LSPConf LSPConfiguration => (InitializeParams -> Core ()) -> Core ()
 whenActiveNotification = whenNotShutdownNotification . whenInitializedNotification
+
+formatOps : List (List Char)
+formatOps = [unpack "$"]
+
+formattingSource : Ref LSPConf LSPConfiguration => DocumentURI -> Core (Maybe String)
+formattingSource uri = do
+  True <- gets LSPConf (contains uri . synchronizedDocuments) | False => pure Nothing
+  if isSuffixOf ".lidr" uri.path then pure Nothing
+    else gets LSPConf (map snd . lookup uri . virtualDocuments)
 
 export
 handleRequest :
@@ -570,68 +580,26 @@ handleRequest TextDocumentCodeLens params = whenActiveRequest $ \conf => do
     lenses <- codeLens params
     pure $ pure $ make lenses
 
-handleRequest TextDocumentFormatting params = whenActiveRequest $ \conf => do
-  logI Channel "Formatting request for \{show params.textDocument.uri}"
-  src <- do Just (_, content) <- gets LSPConf (lookup params.textDocument.uri . virtualDocuments)
-              | Nothing => getSource
-            pure content
-  let ops  = [unpack "$"]
-  let result = formatIdrisSource True True True ops params.options src False
-  let edits : List TextEdit = computeEdits src result
-  logI Channel "Formatting: \{show (length edits)} edits (of \{show (length (lines src))} lines)"
-  case edits of
-    [] => pure $ pure $ make MkNull  -- no changes
-    _  => pure $ pure $ make edits
-
-handleRequest TextDocumentRangeFormatting params = whenActiveRequest $ \conf => do
-  logI Channel "Range formatting request for \{show params.textDocument.uri}"
-  src <- do Just (_, content) <- gets LSPConf (lookup params.textDocument.uri . virtualDocuments)
-              | Nothing => getSource
-            pure content
-  let allLines = lines src
-  let startLine = cast {to = Nat} params.range.start.line
-  let endLine   = cast {to = Nat} params.range.end.line
-  let selected  = take (S endLine `minus` startLine) (drop startLine allLines)
-  let original  = unlines selected
-  let ops  = [unpack "$"]
-  let result = formatIdrisSourceRange True ops params.options original False
-  let edits : List TextEdit = computeEdits original result
+handleRequest TextDocumentFormatting params = whenActiveRequest $ \_ => do
+  Just src <- formattingSource params.textDocument.uri | Nothing => pure $ pure $ make MkNull
+  let edits = computeEdits src (formatIdrisSource True True True formatOps params.options src False)
   case edits of
     [] => pure $ pure $ make MkNull
-    _  => do
-      -- Offset ranges to the start of the selection
-      let offsetEdits = map (\(MkTextEdit rng txt) =>
-            MkTextEdit { range = MkRange
-              (MkPosition (rng.start.line + params.range.start.line) rng.start.character)
-              (MkPosition (rng.end.line + params.range.start.line) rng.end.character)
-            , newText = txt }) edits
-      pure $ pure $ make offsetEdits
+    _ => pure $ pure $ make edits
 
-handleRequest TextDocumentOnTypeFormatting params = whenActiveRequest $ \conf => do
-  logI Channel "OnType formatting at \{show params.position}"
-  src <- do Just (_, content) <- gets LSPConf (lookup params.textDocument.uri . virtualDocuments)
-              | Nothing => getSource
-            pure content
-  let allLines = lines src
-  let lineIdx = cast {to = Nat} params.position.line
-  let ops  = [unpack "$"]
-  case elemAt allLines lineIdx of
-    Nothing => pure $ pure $ make MkNull
-    Just ln => do
-      let opts = MkFormattingOptions
-            { tabSize = params.options.tabSize
-            , insertSpaces = params.options.insertSpaces
-            , trimTrailingWhitespace = params.options.trimTrailingWhitespace
-            , insertFinalNewline = Nothing
-            , trimFinalNewlines = Nothing
-            , other = [] }
-      let formatted = transformLine True ops opts ln
-      let edit = MkTextEdit
-            { range = MkRange (MkPosition params.position.line 0)
-                              (MkPosition params.position.line (cast (length ln)))
-            , newText = formatted }
-      let edits : List TextEdit = [edit]
-      pure $ pure $ make edits
+handleRequest TextDocumentRangeFormatting params = whenActiveRequest $ \_ => do
+  Just src <- formattingSource params.textDocument.uri | Nothing => pure $ pure $ make MkNull
+  let edits = formatRangeEdits formatOps params.options src params.range
+  case edits of
+    [] => pure $ pure $ make MkNull
+    _ => pure $ pure $ make edits
+
+handleRequest TextDocumentOnTypeFormatting params = whenActiveRequest $ \_ => do
+  Just src <- formattingSource params.textDocument.uri | Nothing => pure $ pure $ make MkNull
+  let edits = formatOnTypeEdits formatOps params.options src params.position params.ch
+  case edits of
+    [] => pure $ pure $ make MkNull
+    _ => pure $ pure $ make edits
 
 handleRequest TextDocumentPrepareCallHierarchy params = whenActiveRequest $ \conf => do
   logI Channel "PrepareCallHierarchy for \{show params.textDocument.uri}"
@@ -747,11 +715,12 @@ handleNotification WorkspaceDidChangeConfiguration params = whenActiveNotificati
 
 handleNotification TextDocumentDidOpen params = whenActiveNotification $ \conf => do
   logI Channel "Received didOpen notification for \{show params.textDocument.uri}"
-  ignore $ loadURI conf params.textDocument.uri (Just params.textDocument.version)
   update LSPConf
-    { virtualDocuments
+    { synchronizedDocuments $= insert params.textDocument.uri
+    , virtualDocuments
         $= insert params.textDocument.uri (params.textDocument.version, params.textDocument.text)
     }
+  ignore $ loadURI conf params.textDocument.uri (Just params.textDocument.version)
 
 handleNotification TextDocumentDidSave params = whenActiveNotification $ \conf => do
   logI Channel "Received didSave notification for \{show params.textDocument.uri}"
@@ -760,6 +729,10 @@ handleNotification TextDocumentDidSave params = whenActiveNotification $ \conf =
     , errorFiles $= delete params.textDocument.uri
     , semanticTokensSentFiles $= delete params.textDocument.uri
     })
+  whenJust params.text $ \text =>
+    when !(gets LSPConf (contains params.textDocument.uri . synchronizedDocuments)) $ do
+      version <- gets LSPConf (maybe 0 fst . lookup params.textDocument.uri . virtualDocuments)
+      update LSPConf ({ virtualDocuments $= insert params.textDocument.uri (version, text) })
   ignore $ loadURI conf params.textDocument.uri Nothing
   when (fromMaybe False $ conf.capabilities.workspace >>= semanticTokens >>= refreshSupport) $ do
     logI SemanticTokens "Sending semantic tokens for \{show params.textDocument.uri}"
@@ -768,8 +741,9 @@ handleNotification TextDocumentDidSave params = whenActiveNotification $ \conf =
 handleNotification TextDocumentDidChange params = whenActiveNotification $ \conf => do
   logI Channel "Received didChange notification for \{show params.textDocument.uri}"
   update LSPConf ({ dirtyFiles $= insert params.textDocument.uri})
-  whenJust !(gets LSPConf (lookup params.textDocument.uri . virtualDocuments)) $ \(v,content) => do
-    case changeVirtualContent params.contentChanges content of
+  when !(gets LSPConf (contains params.textDocument.uri . synchronizedDocuments)) $ do
+    content <- gets LSPConf (map snd . lookup params.textDocument.uri . virtualDocuments)
+    case changeDocument params.contentChanges content of
       Left e => do
         update LSPConf ({ virtualDocuments $= delete params.textDocument.uri })
         logE Server "didChange notification for \{show params.textDocument.uri} invalidated virtual file: \{e}"
@@ -788,6 +762,7 @@ handleNotification TextDocumentDidClose params = whenActiveNotification $ \conf 
                   , semanticTokensSentFiles $= delete params.textDocument.uri
                   , completionCache $= delete params.textDocument.uri
                   , virtualDocuments $= delete params.textDocument.uri
+                  , synchronizedDocuments $= delete params.textDocument.uri
                   })
   logI Server $ "File \{show params.textDocument.uri} closed"
 
