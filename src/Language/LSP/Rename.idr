@@ -2,6 +2,7 @@ module Language.LSP.Rename
 
 import Core.Context
 import Core.Core
+import Core.FC
 import Core.Metadata
 import Core.Name
 import Idris.REPL.Opts
@@ -10,11 +11,13 @@ import Data.Maybe
 import Data.SortedMap
 import Data.String
 import Language.LSP.Message
-import Language.LSP.References
 import Language.LSP.Utils
+import Libraries.Data.PosMap
+import Libraries.Text.Bounded
+import Libraries.Text.Lexer.Tokenizer
+import Parser.Lexer.Source
 import Server.Configuration
 import Server.Log
-import Server.Utils
 
 -- Build a WorkspaceEdit that replaces every occurrence at each location
 -- with `newName`.
@@ -33,67 +36,95 @@ buildRenameEdit newName locs =
       let te = MkTextEdit rng newName
       in insert uri (te :: fromMaybe [] (lookup uri acc)) acc
 
-isIdChar : Char -> Bool
-isIdChar c = isAlphaNum c || c == '_' || c == '\''
+-- Idris source columns count code points. With no position encoding advertised,
+-- LSP uses UTF-16 code units, including for requests inside saved documents.
+utf16Width : Char -> Nat
+utf16Width c = if ord c > 65535 then 2 else 1
 
-extractWordAt : String -> Int -> Maybe (Range, String, Int, Int)
-extractWordAt ln col =
-  let chars = unpack ln
-      beforeChars = reverse $ takeWhile isIdChar $ reverse $ take (cast col) chars
-      afterChars = takeWhile isIdChar $ drop (cast col) chars
-      word = pack beforeChars ++ pack afterChars
-      startCol = col - cast (length beforeChars)
-      endCol = startCol + cast (length word)
-   in if null word then Nothing
-      else Just (MkRange (MkPosition 0 startCol) (MkPosition 0 endCol), word, startCol, endCol)
+sourceColumn : Nat -> List Char -> Maybe Int
+sourceColumn Z _ = Just 0
+sourceColumn _ [] = Nothing
+sourceColumn remaining (c :: cs) =
+  let width = utf16Width c in
+  if remaining < width then Nothing
+    else map (1 +) (sourceColumn (minus remaining width) cs)
+
+lineAt : Int -> List String -> Maybe String
+lineAt line source = if line < 0 then Nothing else head' (drop (cast line) source)
+
+toClientPosition : List String -> FilePos -> Maybe Position
+toClientPosition source (line, col) = do
+  text <- lineAt line source
+  let chars = unpack text
+  if col < 0 || cast col > length chars
+    then Nothing
+    else Just $ MkPosition line $ cast $ sum $ map utf16Width $ take (cast col) chars
+
+toClientRange : List String -> NonEmptyFC -> Maybe Range
+toClientRange source loc =
+  [| MkRange (toClientPosition source (startPos loc)) (toClientPosition source (endPos loc)) |]
+
+-- Local names may be stored as the same bare Name across shadowing binders.
+-- Require exactly one compiler binding and proof that every lexer occurrence
+-- of that spelling is covered by metadata before returning any edits.
+renameTarget : Ref MD Metadata => Ref ROpts REPLOpts =>
+               Position -> Core (Maybe (String, Range, List Range, List String))
+renameTarget (MkPosition line col) = do
+  source <- getSource
+  meta <- get MD
+  pure $ do
+    let fileLines = lines source
+    text <- lineAt line fileLines
+    guard (col >= 0)
+    sourceCol <- sourceColumn (cast col) (unpack text)
+    Right (_, tokens) <- pure (lex source) | Left _ => Nothing
+    let identifiers = mapMaybe ident tokens
+    (word, selected) <- find (\(_, (start, end)) => start <= (line, sourceCol)
+                                                    && (line, sourceCol) < end) identifiers
+    let localName = UN (Basic word)
+    let isTarget : (NonEmptyFC, Name) -> Bool = \(loc, name) => origin loc == meta.sourceIdent && name == localName
+    [(binding, _)] <- pure (filter isTarget meta.bindingLocs) | _ => Nothing
+    let inFile = filter isTarget (toList meta.nameLocMap)
+    let known = (startPos binding, endPos binding)
+                  :: map (\(loc, _) => (startPos loc, endPos loc)) inFile
+    let occurrences = map snd (filter ((== word) . fst) identifiers)
+    guard (all (\range => range `elem` known) occurrences)
+    guard ((startPos binding, endPos binding) `elem` occurrences)
+    selection <- toClientRange fileLines (meta.sourceIdent, fst selected, snd selected)
+    ranges <- traverse (\(start, end) => toClientRange fileLines (meta.sourceIdent, start, end))
+                       occurrences
+    pure (word, selection, ranges, map fst identifiers)
+  where
+    ident : WithBounds Token -> Maybe (String, (FilePos, FilePos))
+    ident token = case token.val of
+      Ident word => Just (word, (start token, end token))
+      _ => Nothing
+
+validNewName : String -> Bool
+validNewName name = case (unpack name, lex name) of
+  (first :: _, Right ([], [token, _])) =>
+    case token.val of
+      Ident word => word == name && isLower first
+      _ => False
+  _ => False
 
 export
-prepareRename : Ref Ctxt Defs
-             => Ref MD Metadata
-             => Ref LSPConf LSPConfiguration
-             => Ref ROpts REPLOpts
-             => PrepareRenameParams -> Core (Maybe (Range, String))
+prepareRename : Ref MD Metadata => Ref ROpts REPLOpts =>
+                PrepareRenameParams -> Core (Maybe (Range, String))
 prepareRename params = do
-  logD Rename "prepareRename at \{show params.position}"
-  nameLocs <- gets MD nameLocMap
-  let Just (loc, name) = findPointInTreeLoc (cast params.position) nameLocs
-    | Nothing => do
-        -- Metadata miss — fall back to extracting the word at cursor from source
-        logD Rename "No metadata at cursor, trying text extraction"
-        src <- getSource
-        let srcLines = lines src
-        let lineIdx = cast {to = Nat} params.position.line
-        case drop lineIdx srcLines of
-          [] => pure Nothing
-          (ln :: _) =>
-            case extractWordAt ln params.position.character of
-              Nothing => pure Nothing
-              Just (_, word, sc, ec) => do
-                logD Rename "Text fallback found: \{word}"
-                pure $ Just (MkRange (MkPosition params.position.line sc)
-                                     (MkPosition params.position.line ec), word)
-  pure $ Just (cast loc, show (dropNS name))
+  target <- renameTarget params.position
+  pure $ map (\(word, selection, _, _) => (selection, word)) target
 
 export
-rename : Ref Ctxt Defs
-      => Ref MD Metadata
-      => Ref LSPConf LSPConfiguration
-      => RenameParams -> Core (Maybe WorkspaceEdit)
+rename : Ref Ctxt Defs => Ref MD Metadata => Ref ROpts REPLOpts =>
+         RenameParams -> Core (Maybe WorkspaceEdit)
 rename params = do
-  let uri     = params.textDocument.uri
-  let newName = params.newName
-  logI Rename "Rename \{show uri} -> \{show newName}"
-  let refParams = MkReferenceParams
-        { workDoneToken      = Nothing
-        , partialResultToken = Nothing
-        , textDocument       = params.textDocument
-        , position           = (params).position
-        , context            = MkReferenceContext { includeDeclaration = True }
-        }
-  locs <- findReferences refParams
-  let uniqueLocs = nub locs
-  case uniqueLocs of
-    [] => do logD Rename "No references found"
-             pure Nothing
-    _  => do logI Rename "Renaming \{show (length uniqueLocs)} references"
-             pure $ Just $ buildRenameEdit params.newName uniqueLocs
+  Just (word, _, ranges, identifiers) <- renameTarget params.position
+    | Nothing => pure Nothing
+  let name = params.newName
+  if name == word || not (validNewName name) || (name `elem` identifiers)
+    then pure Nothing
+    else do
+      defs <- get Ctxt
+      [] <- lookupCtxtName (UN (Basic name)) (gamma defs) | _ => pure Nothing
+      pure $ Just $ buildRenameEdit name (map (MkLocation params.textDocument.uri) ranges)

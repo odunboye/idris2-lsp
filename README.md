@@ -82,3 +82,18 @@ The following table specifies the list of keys that enable each code actions. A 
 ## Examples
 
 Some examples can be found in the `test/lsp/example` directory. Many of the existing functionality still needs to be documented.
+
+## Neovim toolchain smoke test
+
+Using a Neovim configuration that provides `:IdrisToolchainInfo`, copy
+`tests/neovim-demo.idr` into two temporary Idris packages as `Demo.idr`.
+Configure one package to use the fork toolchain and the other to use the upstream
+toolchain. Install both language servers through their respective Pack configurations.
+Set `IDRIS_SMOKE_FORK_FILE` and `IDRIS_SMOKE_UPSTREAM_FILE` to the two source paths.
+Set `IDRIS_SMOKE_FORK_SERVER` and `IDRIS_SMOKE_UPSTREAM_SERVER` to the expected LSP
+versions, and `IDRIS_SMOKE_FORK_COMPILER` and `IDRIS_SMOKE_UPSTREAM_COMPILER` to the
+expected Idris versions, including their revision suffixes.
+
+```sh
+nvim --headless -i NONE -n '+luafile tests/neovim-toolchains.lua'
+```

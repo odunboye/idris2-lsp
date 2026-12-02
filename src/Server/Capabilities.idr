@@ -94,11 +94,6 @@ codeLensOptions = MkCodeLensOptions
   , resolveProvider  = Nothing
   }
 
-documentLinkOptions = MkDocumentLinkOptions
-  { workDoneProgress = Nothing
-  , resolveProvider  = Nothing
-  }
-
 executeCommandOptions = MkExecuteCommandOptions
   { workDoneProgress = Nothing
   , commands         = ["repl", "exprSearchWithHints", "refineHoleWithHints", "metavars"]
@@ -140,7 +135,7 @@ serverCapabilities = MkServerCapabilities
   , documentSymbolProvider           = Just $ make documentSymbolOptions
   , codeActionProvider               = Just $ make codeActionOptions
   , codeLensProvider                 = Just codeLensOptions
-  , documentLinkProvider             = Just documentLinkOptions
+  , documentLinkProvider             = Nothing
   , colorProvider                    = Just $ make False
   , documentFormattingProvider       = Just $ make True
   , documentRangeFormattingProvider  = Just $ make True

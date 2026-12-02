@@ -9,7 +9,9 @@ import Core.Metadata
 import Idris.REPL.Opts
 import Core.Name.Namespace
 import Core.Options
+import Core.TT
 import Data.List
+import Data.Maybe
 import Data.SortedMap
 import Data.String
 import Data.String.Parser
@@ -85,6 +87,86 @@ mkLocation : Ref Ctxt Defs
 mkLocation (MkFC f s e) = mkLocation' f s e
 mkLocation (MkVirtualFC f s e) = mkLocation' f s e
 mkLocation _ = pure Nothing
+
+-- The elaborated LHS stores the location of the function head separately
+-- from the whole checked clause or the doc comment on its declaration.
+clauseHead : Ref Ctxt Defs => Name -> GlobalDef -> Core (Maybe NonEmptyFC)
+clauseHead name def = case def.definition of
+  PMDef _ _ _ _ clauses => firstHead clauses
+  _ => pure Nothing
+  where
+    firstHead : List (vs : Scope ** (Env Term vs, Term vs, Term vs)) ->
+                Core (Maybe NonEmptyFC)
+    firstHead [] = pure Nothing
+    firstHead ((_ ** (_, lhs, _)) :: rest) = case getFn lhs of
+      Ref fc _ n => do
+        fullName <- getFullName n
+        case isConcreteFC fc of
+          Just loc => if fullName == name && startPos loc < endPos loc
+                        then pure (Just loc)
+                        else firstHead rest
+          Nothing => firstHead rest
+      _ => firstHead rest
+
+navigationMetadata : Ref Ctxt Defs => Ref MD Metadata => FC -> Core Metadata
+navigationMetadata fc = do
+  current <- get MD
+  let Just target = isConcreteFC fc
+    | Nothing => pure current
+  if origin target == current.sourceIdent
+    then pure current
+    else case origin target of
+      PhysicalIdrSrc moduleName =>
+        catch (do source <- nsToSource replFC moduleName
+                  file <- getTTCFileName source "ttm"
+                  readMetadata file)
+              (const (pure current))
+      _ => pure current
+
+nameToken : Metadata -> Name -> NonEmptyFC -> Maybe NonEmptyFC
+nameToken meta name bounds =
+  map fst $ find (\(loc, n) => n == name && origin loc == origin bounds
+                           && within (startPos loc) bounds && within (endPos loc) bounds
+                           && startPos loc < endPos loc) (toList meta.nameLocMap)
+
+clauseLocation : Metadata -> Name -> Maybe NonEmptyFC
+clauseLocation meta name = head' $ sortBy (\x, y => compare (startPos x) (startPos y)) $
+  mapMaybe (\(bounds, _, lhs) => if headName lhs == Just name
+                                  then nameToken meta name bounds
+                                  else Nothing) meta.lhsApps
+  where
+    headName : Term vars -> Maybe Name
+    headName (Bind _ _ _ body) = headName body
+    headName (App _ fn _) = headName fn
+    headName (Ref _ _ n) = Just n
+    headName _ = Nothing
+
+-- Saved metadata does not always retain clause heads (lhsApps primarily
+-- records clauses with holes). For a prefix declaration, use the first
+-- occurrence of the resolved name at the signature's indentation, stopping
+-- at the next declaration at that indentation or farther left.
+prefixClauseLocation : Metadata -> Name -> Maybe NonEmptyFC
+prefixClauseLocation meta name = do
+  (bounds, _) <- find (\(_, (n, _, _)) => n == name) meta.tydecls
+  signature <- nameToken meta name bounds
+  let nextDeclarations = filter (\loc => origin loc == origin bounds
+                       && startPos loc > endPos bounds
+                       && startCol loc <= startCol signature) (map fst meta.tydecls)
+  let beforeNext = \loc => all (\next => startPos loc < startPos next) nextDeclarations
+  map fst $ find (\(loc, n) => n == name && origin loc == origin bounds
+                             && startLine loc > endLine bounds
+                             && startCol loc == startCol signature
+                             && startPos loc < endPos loc
+                             && beforeNext loc) (toList meta.nameLocMap)
+
+declarationLocation : Ref Ctxt Defs
+                   => Ref LSPConf LSPConfiguration
+                   => Metadata -> Name -> GlobalDef -> Core (Maybe Location)
+declarationLocation meta name def = do
+  let Just bounds = map fst (find (\(_, (n, _, _)) => n == name) meta.tydecls)
+                      <|> isConcreteFC def.location
+    | Nothing => mkLocation def.location
+  mkLocation $ justFC $ fromMaybe bounds (nameToken meta name bounds)
 
 gotoImportDefinition : Ref Ctxt Defs
                     => Ref MD Metadata
@@ -179,7 +261,14 @@ gotoDefinition params = do
     | Nothing => logD GotoDefinition "\{show name} is not in the global context" >> pure Nothing
   logI GotoDefinition "Found definition of \{show name}"
 
-  mkLocation globalDef.location
+  meta <- navigationMetadata globalDef.location
+  case clauseLocation meta name of
+    Just loc => mkLocation (justFC loc)
+    Nothing => case !(clauseHead name globalDef) of
+      Just loc => mkLocation (justFC loc)
+      Nothing => case prefixClauseLocation meta name of
+        Just loc => mkLocation (justFC loc)
+        Nothing => declarationLocation meta name globalDef
 
 ||| Goto declaration: jump to the type signature.
 ||| For globals, finds the type declaration in tydecls metadata.
@@ -208,17 +297,7 @@ gotoDeclaration params = do
   -- Check if it's a global name
   context <- gets Ctxt gamma
   case !(lookupCtxtExact name context) of
-    Just globalDef => do
-      -- Global: find its type declaration in tydecls
-      meta <- get MD
-      case find (\(_, (n, _, _)) => n == name) meta.tydecls of
-        Just (fc, _) => do
-          logI GotoDefinition "Found declaration for global \{show name}"
-          mkLocation (justFC fc)
-        Nothing => do
-          -- Fallback: GlobalDef location (covers sig + def)
-          logI GotoDefinition "No tydecl, using GlobalDef location for \{show name}"
-          mkLocation globalDef.location
+    Just globalDef => declarationLocation !(navigationMetadata globalDef.location) name globalDef
     Nothing => do
       -- Local: find the enclosing function and jump to its type signature
       logD GotoDefinition "\{show name} is local, finding enclosing function declaration"
