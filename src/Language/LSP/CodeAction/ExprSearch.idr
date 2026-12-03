@@ -2,6 +2,9 @@ module Language.LSP.CodeAction.ExprSearch
 
 import Core.Case.CaseTree
 import Core.Context
+import Core.Options
+import Data.List
+import Data.Maybe
 import Core.Core
 import Core.Env
 import Core.Metadata
@@ -37,6 +40,10 @@ record ExprSearchWithHintsParams where
   hints : List String
 
 %runElab deriveJSON defaultOpts `{ExprSearchWithHintsParams}
+
+export
+exprSearchDocument : ExprSearchWithHintsParams -> DocumentURI
+exprSearchDocument params = params.codeAction.textDocument.uri
 
 dropLams : Nat -> RawImp -> RawImp
 dropLams Z tm = tm
@@ -98,11 +105,20 @@ exprSearch' params hints = do
     let showPTerm : IPTerm -> String = if toBrack then show . addBracket replFC else show
     names <- lookupDefName name defs.gamma
     solutions <- case names of
-      [(n, nidx, Hole locs _)] =>
+      [(n, nidx, Hole locs _)] => do
+        let timeout = searchTimeout !getSession
+        -- General code-action menus should return promptly. Explicit searches
+        -- retain the configured compiler budget.
+        when (isNothing params.context.only && null hints) $
+          updateSession { searchTimeout := min 250 timeout }
+        let restore = updateSession { searchTimeout := timeout }
         catch (do searchtms <- exprSearchN replFC fuel name hints
+                  restore
                   traverse (map showPTerm . pterm . map defaultKindedName . dropLams locs) searchtms)
-              (\case Timeout _ => logI ExprSearch "Timed out" >> pure []
-                     err => logC ExprSearch "Unexpected error while searching" >> throw err)
+              (\err => do restore
+                          case err of
+                            Timeout _ => logI ExprSearch "Timed out" >> pure []
+                            _ => logC ExprSearch "Unexpected error while searching" >> throw err)
       [(n, nidx, PMDef pi [] (STerm _ tm) _ _)] => case holeInfo pi of
         NotHole => logD ExprSearch "\{show name} is not a metavariable" >> pure []
         SolvedHole locs => do
@@ -112,7 +128,7 @@ exprSearch' params hints = do
       _ => logD ExprSearch "\{show name} is not a metavariable" >> pure []
 
     let range = MkRange (uncurry MkPosition nstart) (uncurry MkPosition nend)
-    let actions = buildCodeAction name params.textDocument.uri range <$> solutions
+    let actions = buildCodeAction name params.textDocument.uri range <$> take 8 (nub solutions)
     pure actions
 
 export

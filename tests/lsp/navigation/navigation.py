@@ -17,7 +17,7 @@ def send(server, method, params=None, request_id=None):
     server.stdin.flush()
 
 
-def receive(server, request_id):
+def receive(server, request_id=None, method=None):
     while True:
         headers = {}
         while True:
@@ -29,7 +29,9 @@ def receive(server, request_id):
             name, value = line.decode().split(":", 1)
             headers[name.lower()] = value.strip()
         message = json.loads(server.stdout.read(int(headers["content-length"])))
-        if message.get("id") == request_id:
+        if method is not None and message.get("method") == method:
+            return message["params"]
+        if request_id is not None and message.get("id") == request_id:
             assert "result" in message, message
             return message["result"]
 
@@ -66,7 +68,7 @@ def check(server, root):
         "processId": None,
         "rootUri": root.as_uri(),
         "workspaceFolders": [{"uri": root.as_uri(), "name": "sample"}],
-        "capabilities": {},
+        "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": True}}},
     }, 1)
     capabilities = receive(server, 1)["capabilities"]
     assert "documentLinkProvider" not in capabilities, capabilities
@@ -137,6 +139,83 @@ def check(server, root):
     assert request("prepareRename", 15, column) is None
     assert request("rename", 15, column, "reading") is None
 
+    assert request("definition", 9, 9) == location(client, 6, 0, 4)
+    assert request("hover", 9, 9)["contents"]["value"] == "Client.call : Nat -> Nat"
+
+    hole_source = text + "\nfill : (x : Nat) -> Nat\nfill x = ?goal\n"
+    send(server, "textDocument/didChange", {
+        "textDocument": {"uri": uri, "version": 3},
+        "contentChanges": [{"text": hole_source}],
+    })
+    diagnostics = receive(server, method="textDocument/publishDiagnostics")
+    # Version 2 may already be waiting in the queue.
+    while diagnostics.get("version") != 3:
+        diagnostics = receive(server, method="textDocument/publishDiagnostics")
+    hole_line = hole_source.splitlines().index("fill x = ?goal")
+    goal = request("hover", hole_line, 10)["contents"]["value"]
+    assert "x : Nat" in goal and "goal" in goal, goal
+    request_id += 1
+    position = {"line": hole_line, "character": 10}
+    send(server, "textDocument/codeAction", {
+        "textDocument": {"uri": uri},
+        "range": {"start": position, "end": position},
+        "context": {"diagnostics": [], "only": ["refactor.rewrite.ExprSearch"]},
+    }, request_id)
+    actions = receive(server, request_id)
+    edits = [
+        change
+        for action in actions
+        for change in action["edit"]["documentChanges"]
+    ]
+    assert edits and all(e["textDocument"] == {"uri": uri, "version": 3} for e in edits), edits
+    fill = next(edit for change in edits for edit in change["edits"] if edit["newText"] == "x")
+    assert fill["range"]["start"]["line"] == fill["range"]["end"]["line"] == hole_line
+    first = fill["range"]["start"]["character"]
+    last = fill["range"]["end"]["character"]
+    applied = hole_source.splitlines(keepends=True)
+    assert applied[hole_line][first:last] == "?goal"
+    applied[hole_line] = applied[hole_line][:first] + fill["newText"] + applied[hole_line][last:]
+    send(server, "textDocument/didChange", {
+        "textDocument": {"uri": uri, "version": 4},
+        "contentChanges": [{"text": "".join(applied)}],
+    })
+    diagnostics = receive(server, method="textDocument/publishDiagnostics")
+    assert diagnostics["version"] == 4 and not diagnostics["diagnostics"], diagnostics
+
+    broken = hole_source.replace("fill x = ?goal", 'fill x = "wrong"')
+    send(server, "textDocument/didChange", {
+        "textDocument": {"uri": uri, "version": 5},
+        "contentChanges": [{"text": broken}],
+    })
+    diagnostics = receive(server, method="textDocument/publishDiagnostics")
+    assert diagnostics["version"] == 5
+    assert any(d["severity"] == 1 for d in diagnostics["diagnostics"]), diagnostics
+
+    # A stale change arriving late cannot replace the checked snapshot.
+    send(server, "textDocument/didChange", {
+        "textDocument": {"uri": uri, "version": 3},
+        "contentChanges": [{"text": hole_source}],
+    })
+    assert request("hover", hole_line, 10) is None
+    assert client.read_text() == text
+
+    # A new file can be checked before it exists on disk.
+    draft = root / "Draft.idr"
+    draft_uri = draft.as_uri()
+    send(server, "textDocument/didOpen", {"textDocument": {
+        "uri": draft_uri, "version": 1, "languageId": "idris2",
+        "text": "module Draft\nimport Library\nvalue : Nat\nvalue = bump 1\n",
+    }})
+    diagnostics = receive(server, method="textDocument/publishDiagnostics")
+    assert diagnostics["uri"] == draft_uri and not diagnostics["diagnostics"], diagnostics
+    request_id += 1
+    send(server, "textDocument/definition", {
+        "textDocument": {"uri": draft_uri},
+        "position": {"line": 3, "character": 9},
+    }, request_id)
+    assert receive(server, request_id) == location(library, 5, 0, 4)
+    assert not draft.exists()
+
     request_id += 1
     send(server, "shutdown", request_id=request_id)
     receive(server, request_id)
@@ -149,7 +228,7 @@ def timed_out(_signal, _frame):
 
 
 signal.signal(signal.SIGALRM, timed_out)
-signal.alarm(30)
+signal.alarm(45)
 executable = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory).resolve()

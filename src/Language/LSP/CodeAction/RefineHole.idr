@@ -43,6 +43,10 @@ record RefineHoleParams where
 %runElab deriveJSON defaultOpts `{RefineHoleParams}
 
 export
+refineHoleDocument : RefineHoleParams -> DocumentURI
+refineHoleDocument params = params.codeAction.textDocument.uri
+
+export
 refineHoleKind : CodeActionKind
 refineHoleKind = Other "refactor.rewrite.RefineHole"
 

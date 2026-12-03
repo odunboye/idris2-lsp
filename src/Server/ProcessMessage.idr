@@ -204,6 +204,48 @@ isDirty uri = gets LSPConf (contains uri . dirtyFiles)
 isError : Ref LSPConf LSPConfiguration => DocumentURI -> Core Bool
 isError uri = gets LSPConf (contains uri . errorFiles)
 
+versionedActions : Ref LSPConf LSPConfiguration =>
+                   InitializeParams -> DocumentURI -> List CodeAction -> Core (List CodeAction)
+versionedActions conf uri actions = do
+  if not !(isDirty uri)
+     then pure actions
+     else do
+       let True = fromMaybe False (conf.capabilities.workspace >>= .workspaceEdit >>= .documentChanges)
+             | False => pure []
+       Just (version, _) <- gets LSPConf (lookup uri . virtualDocuments)
+         | Nothing => pure []
+       pure $ mapMaybe (versionAction version) actions
+  where
+    versionAction : Int -> CodeAction -> Maybe CodeAction
+    versionAction version action = do
+      edit <- action.edit
+      changes <- edit.changes
+      [(target, ranges)] <- pure (Data.SortedMap.toList changes)
+        | _ => Nothing
+      True <- pure (target == uri)
+        | False => Nothing
+      let document = MkOptionalVersionedTextDocumentIdentifier uri (Just version)
+      let changed = MkTextDocumentEdit document (map make ranges)
+      pure ({ edit := Just ({ changes := Nothing, documentChanges := Just [make changed] } edit) } action)
+
+holeHover : Ref Ctxt Defs => Ref Syn SyntaxInfo => Ref ROpts REPLOpts =>
+            Ref LSPConf LSPConfiguration => DocumentURI -> Position -> Core (Maybe String)
+holeHover uri cursor = do
+  holes <- metavarsCmd
+  let Just hole = find (covers cursor) holes
+        | Nothing => pure Nothing
+  pure $ Just $ unlines $
+    map (\p => p.name ++ " : " ++ p.type) hole.premises ++
+    [hole.name ++ " : " ++ hole.type]
+  where
+    covers : Position -> Metavar -> Bool
+    covers pos hole =
+      case hole.location of
+        Nothing => False
+        Just loc => loc.uri == uri &&
+                    (loc.range.start.line, loc.range.start.character) <= (pos.line, pos.character) &&
+                    (pos.line, pos.character) < (loc.range.end.line, loc.range.end.character)
+
 loadURI : Ref LSPConf LSPConfiguration
        => Ref Ctxt Defs
        => Ref UST UState
@@ -216,7 +258,7 @@ loadURI conf uri version = do
   logI Server "Loading file \{show uri}"
   defs <- get Ctxt
   let extraDirs = defs.options.dirs.extra_dirs
-  update LSPConf ({ openFile := Just (uri, fromMaybe 0 version) })
+  update LSPConf { openFile := Nothing, errorFiles $= delete uri }
   update ROpts { evalResultName := Nothing }
   resetContext (Virtual Interactive)
   let fpath = uriPathToSystemPath uri.path
@@ -233,46 +275,43 @@ loadURI conf uri version = do
     | Left err => do let msg = "Cannot load ipkg file for \{show uri}: \{show err}"
                      logE Server msg
                      pure $ Left msg
-  Right res <- coreLift $ File.ReadWrite.readFile fname
-    | Left err => do let msg = "Cannot read file at \{show uri}"
-                     logE Server msg
-                     pure $ Left msg
-  -- Requests that reload compiler state must preserve the editor's snapshot.
-  unless !(gets LSPConf (contains uri . synchronizedDocuments)) $
-    update LSPConf ({ virtualDocuments $= insert uri (fromMaybe 0 version, res) })
-  setSource res
-  errs <- catch
-            (buildDeps fname)
-            (\err => do
-              logE Server "Caught error which shouldn't be leaked while loading file: \{show err}"
-              pure [err])
-  -- FIXME: the compiler always dumps the errors on stdout, requires
-  --        a compiler change.
-  -- NOTE on catch: It seems the compiler sometimes throws errors instead
-  -- of accumulating them in the buildDeps.
-  unless (null errs) $ do
-    update LSPConf ({ errorFiles $= insert uri })
-    -- ModTree 397--308 loads data into context from ttf/ttm if no errors
-    -- In case of error, we reprocess fname to populate metadata and syntax
-    logI Channel "Rebuild \{fname} due to errors"
-    modIdent <- ctxtPathToNS fname
-    let msgPrefix : Doc IdrisAnn = pretty0 ""
-    let buildMsg : Doc IdrisAnn = pretty0 modIdent
-    clearCtxt; addPrimitives
-    put MD (initMetadata (PhysicalIdrSrc modIdent))
-    ignore $ ProcessIdr.process msgPrefix buildMsg fname modIdent
-
+  diskResult <- coreLift $ File.ReadWrite.readFile fname
+  let disk = either (const Nothing) Just diskResult
+  synchronized <- gets LSPConf (contains uri . synchronizedDocuments)
+  cached <- gets LSPConf (lookup uri . virtualDocuments)
+  let snapshot : Maybe (Int, String) = if synchronized then cached else Nothing
+  let Just source = map snd snapshot <|> disk
+        | Nothing => do let msg = "Cannot read file at \{show uri}"
+                        logE Server msg
+                        pure $ Left msg
+  let docVersion = version <|> map Builtin.fst snapshot
+  let useDisk = disk == Just source
+  unless useDisk $ update LSPConf { dirtyFiles $= insert uri }
+  unless synchronized $
+    update LSPConf { virtualDocuments $= insert uri (fromMaybe 0 docVersion, source) }
+  setSource source
+  setCurrentElabSource source
+  errs <- if not useDisk
+             then checkBuffer fname source
+             else do
+               savedErrors <- catch (buildDeps fname) (pure . singleton)
+               -- Preserve metadata for actions on saved modules with errors.
+               unless (null savedErrors) $ ignore $ checkBuffer fname source
+               pure savedErrors
+  setCurrentElabSource source
+  unless (null errs) $
+    update LSPConf { errorFiles $= insert uri }
+  update LSPConf { openFile := Just (uri, fromMaybe 0 docVersion) }
   let caps = (publishDiagnostics <=< textDocument) . capabilities $ conf
   update LSPConf ({ quickfixes := [], cachedActions := empty, cachedHovers := empty })
   traverse_ (findQuickfix caps uri) errs
   defs <- get Ctxt
   session <- getSession
   let warnings = if session.warningsAsErrors then [] else reverse (warnings defs)
-  sendDiagnostics caps uri version warnings errs
+  sendDiagnostics caps uri docVersion warnings errs
   defs <- get Ctxt
   put Ctxt ({ options->dirs->extra_dirs := extraDirs } defs)
-  cNames <- completionNames
-  update LSPConf ({completionCache $= insert uri cNames})
+  update LSPConf {completionCache $= delete uri}
   pure $ Right ()
 
 loadIfNeeded : Ref LSPConf LSPConfiguration
@@ -284,11 +323,13 @@ loadIfNeeded : Ref LSPConf LSPConfiguration
             => Ref PostS PostSession
             => InitializeParams -> URI -> Maybe Int -> Core (Either String ())
 loadIfNeeded conf uri version = do
+  snapshotVersion <- gets LSPConf (map fst . lookup uri . virtualDocuments)
+  let requested = version <|> snapshotVersion
   Just (oldUri, oldVersion) <- gets LSPConf openFile
-    | Nothing => loadURI conf uri version
-  if (oldUri == uri && (isNothing version || (Just oldVersion) == version))
+    | Nothing => loadURI conf uri requested
+  if oldUri == uri && maybe True (== oldVersion) requested
      then pure $ Right ()
-     else loadURI conf uri version
+     else loadURI conf uri requested
 
 withURI : Ref LSPConf LSPConfiguration
        => Ref Ctxt Defs
@@ -300,12 +341,11 @@ withURI : Ref LSPConf LSPConfiguration
        => InitializeParams
        -> URI -> Maybe Int -> Core (Either ResponseError a) -> Core (Either ResponseError a) -> Core (Either ResponseError a)
 withURI conf uri version d k = do
-  when !(isError uri) $ ignore $ logW Server "Trying to load \{show uri} which has errors" >> d
   case !(loadIfNeeded conf uri version) of
        Right () => k
        Left err => do
          logE Server "Error while loading \{show uri}: \{show err}"
-         pure $ Left (MkResponseError (Custom 3) err JNull)
+         d
 
 ||| Guard for requests that requires a successful initialization before being allowed.
 whenInitializedRequest : Ref LSPConf LSPConfiguration => (InitializeParams -> Core (Either ResponseError a)) -> Core (Either ResponseError a)
@@ -404,14 +444,17 @@ handleRequest Shutdown params = do
 
 handleRequest TextDocumentHover params = whenActiveRequest $ \conf => do
   logI Channel "Received hover request for \{show params.textDocument.uri}"
-  False <- isDirty params.textDocument.uri
-    | True => do logW Hover "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
-                 pure $ pure $ make $ MkNull
   withURI conf params.textDocument.uri Nothing (pure $ pure $ make $ MkNull) $ do
     Nothing <- gets LSPConf (map snd . head' . searchPos (cast params.position) . cachedHovers)
       | Just hover => do logD Hover "Found cached action"
                          pure $ pure $ make hover
 
+    case !(holeHover params.textDocument.uri params.position) of
+      Just goal => pure $ pure $ make $ MkHover (make $ MkMarkupContent PlainText goal) Nothing
+      Nothing => normalHover conf
+  where
+   normalHover : InitializeParams -> Core (Either ResponseError (OneOf [Hover, Null]))
+   normalHover conf = do
     defs <- get Ctxt
     nameLocs <- gets MD nameLocMap
 
@@ -444,18 +487,12 @@ handleRequest TextDocumentHover params = whenActiveRequest $ \conf => do
 
 handleRequest TextDocumentDocumentHighlight params = whenActiveRequest $ \conf => do
   logI Channel "Received documentHighlight request for \{show params.textDocument.uri}"
-  False <- isDirty params.textDocument.uri
-    | True => do logW DocumentHighlight "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
-                 pure $ pure $ make $ MkNull
   withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
     highlights <- documentHighlights params
     pure $ pure $ make highlights
 
 handleRequest TextDocumentReferences params = whenActiveRequest $ \conf => do
   logI Channel "Received findReferences request for \{show params.textDocument.uri}"
-  False <- isDirty params.textDocument.uri
-    | True => do logW FindReferences "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
-                 pure $ pure $ make MkNull
   withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
     refs <- findReferences params
     pure $ pure $ make refs
@@ -481,9 +518,6 @@ handleRequest TextDocumentRename params = whenActiveRequest $ \conf => do
 
 handleRequest TextDocumentDefinition params = whenActiveRequest $ \conf => do
   logI Channel "Received gotoDefinition request for \{show params.textDocument.uri}"
-  False <- isDirty params.textDocument.uri
-    | True => do logW GotoDefinition "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
-                 pure $ pure $ make $ MkNull
   withURI conf params.textDocument.uri Nothing (pure $ pure $ make $ MkNull) $ do
     Just link <- gotoDefinition params
       | Nothing => pure $ pure $ make MkNull
@@ -491,8 +525,6 @@ handleRequest TextDocumentDefinition params = whenActiveRequest $ \conf => do
 
 handleRequest TextDocumentDeclaration params = whenActiveRequest $ \conf => do
   logI Channel "Received gotoDeclaration request for \{show params.textDocument.uri}"
-  False <- isDirty params.textDocument.uri
-    | True => pure $ pure $ make MkNull
   withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
     Just link <- gotoDeclaration params
       | Nothing => pure $ pure $ make MkNull
@@ -500,14 +532,11 @@ handleRequest TextDocumentDeclaration params = whenActiveRequest $ \conf => do
 
 handleRequest TextDocumentCodeAction params = whenActiveRequest $ \conf => do
   logI Channel "Received codeAction request for \{show params.textDocument.uri}"
-  False <- isDirty params.textDocument.uri
-    | True => do logW CodeAction "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
-                 pure $ pure $ make $ MkNull
   withURI conf params.textDocument.uri Nothing
     (do quickfixActions <- if maybe True (CodeActionKind.QuickFix `elem`) params.context.only
                               then map Just <$> gets LSPConf quickfixes
                               else pure []
-        pure $ pure $ make $ flatten quickfixActions)
+        pure $ pure $ make $ flatten (map Just !(versionedActions conf params.textDocument.uri (catMaybes quickfixActions))))
     (do quickfixActions <- if maybe True (CodeActionKind.QuickFix `elem`) params.context.only
                               then map Just <$> gets LSPConf quickfixes
                               else pure []
@@ -520,10 +549,11 @@ handleRequest TextDocumentCodeAction params = whenActiveRequest $ \conf => do
         introActions <- map Just <$> intro params
         generateDefActions <- map Just <$> generateDef params
         generateDefNextActions <- map Just <$> generateDefNext params
-        let resp = flatten $ quickfixActions
-                               ++ [splitAction, lemmaAction, withAction, clauseAction, makeCaseAction]
-                               ++ introActions ++ generateDefActions ++ generateDefNextActions ++ exprSearchActions
-        pure $ pure $ make resp)
+        let actions = quickfixActions ++ exprSearchActions
+                       ++ [splitAction, lemmaAction, withAction, clauseAction, makeCaseAction]
+                       ++ introActions ++ generateDefActions ++ generateDefNextActions
+        safe <- versionedActions conf params.textDocument.uri (catMaybes actions)
+        pure $ pure $ make $ flatten (map Just safe))
     where
       flatten : List (Maybe CodeAction) -> List (OneOf [Command, CodeAction])
       flatten [] = []
@@ -537,45 +567,30 @@ handleRequest TextDocumentCodeAction params = whenActiveRequest $ \conf => do
 
 handleRequest TextDocumentSignatureHelp params = whenActiveRequest $ \conf => do
   logI Channel "Received signatureHelp request for \{show params.textDocument.uri}"
-  False <- isDirty params.textDocument.uri
-    | True => do logW SignatureHelp "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
-                 pure $ pure $ make $ MkNull
   withURI conf params.textDocument.uri Nothing (pure $ pure $ make $ MkNull) $ do
     Just signatureHelpData <- signatureHelp params | Nothing => pure $ pure $ make MkNull
     pure $ pure $ make signatureHelpData
 
 handleRequest TextDocumentDocumentSymbol params = whenActiveRequest $ \conf => do
   logI Channel "Received documentSymbol request for \{show params.textDocument.uri}"
-  False <- isDirty params.textDocument.uri
-    | True => do logW DocumentSymbol "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
-                 pure $ pure $ make $ MkNull
   withURI conf params.textDocument.uri Nothing (pure $ pure $ make $ MkNull) $ do
     documentSymbolData <- documentSymbol params
     pure $ pure $ make documentSymbolData
 
 handleRequest TextDocumentFoldingRange params = whenActiveRequest $ \conf => do
   logI Channel "Received foldingRange request for \{show params.textDocument.uri}"
-  False <- isDirty params.textDocument.uri
-    | True => do logW FoldingRange "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
-                 pure $ pure $ make MkNull
   withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
     ranges <- foldingRanges params
     pure $ pure $ make ranges
 
 handleRequest TextDocumentInlayHint params = whenActiveRequest $ \conf => do
   logI Channel "Received inlayHint request for \{show params.textDocument.uri}"
-  False <- isDirty params.textDocument.uri
-    | True => do logW InlayHints "\{show params.textDocument.uri} has unsaved changes, cannot complete the request"
-                 pure $ pure $ make MkNull
   withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
     hints <- inlayHint params
     pure $ pure $ make hints
 
 handleRequest TextDocumentCodeLens params = whenActiveRequest $ \conf => do
   logI Channel "Code lens request for \{show params.textDocument.uri}"
-  False <- isDirty params.textDocument.uri
-    | True => do logW Channel "\{show params.textDocument.uri} has unsaved changes"
-                 pure $ pure $ make MkNull
   withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
     lenses <- codeLens params
     pure $ pure $ make lenses
@@ -603,9 +618,6 @@ handleRequest TextDocumentOnTypeFormatting params = whenActiveRequest $ \_ => do
 
 handleRequest TextDocumentPrepareCallHierarchy params = whenActiveRequest $ \conf => do
   logI Channel "PrepareCallHierarchy for \{show params.textDocument.uri}"
-  False <- isDirty params.textDocument.uri
-    | True => do logW Channel "\{show params.textDocument.uri} has unsaved changes"
-                 pure $ pure $ make MkNull
   withURI conf params.textDocument.uri Nothing (pure $ pure $ make MkNull) $ do
     items <- prepareCallHierarchy params
     pure $ pure $ make items
@@ -621,10 +633,15 @@ handleRequest CallHierarchyOutgoingCalls params = whenActiveRequest $ \conf => d
   pure $ pure $ make outgoing
 
 handleRequest TextDocumentCompletion params = whenActiveRequest $ \conf => do
-  logW Channel $ "Received an completion request for \{show params.textDocument.uri}"
-  case !(completion params) of
-    Nothing => pure $ pure $ make MkNull
-    Just cs => pure $ pure $ make cs
+  let uri = params.textDocument.uri
+  logD Channel "Received completion request for \{show uri}"
+  withURI conf uri Nothing (pure $ pure $ make $ MkNull) $ do
+    unless !(gets LSPConf (isJust . lookup uri . completionCache)) $ do
+      names <- completionNames
+      update LSPConf {completionCache $= insert uri names}
+    case !(completion params) of
+      Nothing => pure $ pure $ make MkNull
+      Just cs => pure $ pure $ make cs
 
 handleRequest TextDocumentDocumentLink params = whenActiveRequest $ \conf => do
   -- TODO: still unimplemented, but send empty message to avoid errors
@@ -633,11 +650,11 @@ handleRequest TextDocumentDocumentLink params = whenActiveRequest $ \conf => do
   pure $ pure $ make MkNull
 
 handleRequest TextDocumentSemanticTokensFull params = whenActiveRequest $ \conf => do
-    False <- isDirty params.textDocument.uri
-      | True => pure $ Left (MkResponseError RequestCancelled "Document Dirty" JNull)
     Nothing <- gets LSPConf (lookup params.textDocument.uri . semanticTokensSentFiles)
       | Just tokens => pure $ pure $ (make $ tokens)
     withURI conf params.textDocument.uri Nothing (pure $ Left (MkResponseError RequestCancelled "Document Errors" JNull)) $ do
+      False <- isError params.textDocument.uri
+        | True => pure $ Left (MkResponseError RequestCancelled "Document Errors" JNull)
       md <- get MD
       src <- getSource
       let srcLines = lines src
@@ -664,16 +681,20 @@ handleRequest WorkspaceExecuteCommand (MkExecuteCommandParams _ "metavars" _) = 
   Right . toJSON <$> metavarsCmd
 handleRequest WorkspaceExecuteCommand (MkExecuteCommandParams _ "exprSearchWithHints" (Just [json])) = whenActiveRequest $ \conf => do
   logI Channel "Received exprSearchWithHints command request"
-  let Just params = fromJSON json
+  let Just params = fromJSON {a = ExprSearchWithHintsParams} json
     | Nothing => pure $ Left (invalidParams "Expected ExprSearchWithHintsParams")
-  actions <- exprSearchWithHints params
-  pure $ Right (toJSON actions)
+  let uri = exprSearchDocument params
+  withURI conf uri Nothing (pure $ Right $ toJSON (the (List CodeAction) [])) $ do
+    actions <- exprSearchWithHints params
+    Right . toJSON <$> versionedActions conf uri actions
 handleRequest WorkspaceExecuteCommand (MkExecuteCommandParams _ "refineHole" (Just [json])) = whenActiveRequest $ \conf => do
   logI Channel "Received refineHole command request"
-  let Just params = fromJSON json
+  let Just params = fromJSON {a = RefineHoleParams} json
     | Nothing => pure $ Left (invalidParams "Expected RefineHoleParams")
-  actions <- refineHole params
-  pure $ Right (toJSON actions)
+  let uri = refineHoleDocument params
+  withURI conf uri Nothing (pure $ Right $ toJSON (the (List CodeAction) [])) $ do
+    actions <- refineHole params
+    Right . toJSON <$> versionedActions conf uri actions
 handleRequest WorkspaceExecuteCommand (MkExecuteCommandParams _ "browseNamespace" (Just [json])) = whenActiveRequest $ \conf => do
   logI Channel "Received browseNamespace command request"
   let Just params = fromJSON {a = String} json
@@ -740,16 +761,19 @@ handleNotification TextDocumentDidSave params = whenActiveNotification $ \conf =
 
 handleNotification TextDocumentDidChange params = whenActiveNotification $ \conf => do
   logI Channel "Received didChange notification for \{show params.textDocument.uri}"
-  update LSPConf ({ dirtyFiles $= insert params.textDocument.uri})
-  when !(gets LSPConf (contains params.textDocument.uri . synchronizedDocuments)) $ do
-    content <- gets LSPConf (map snd . lookup params.textDocument.uri . virtualDocuments)
-    case changeDocument params.contentChanges content of
-      Left e => do
-        update LSPConf ({ virtualDocuments $= delete params.textDocument.uri })
-        logE Server "didChange notification for \{show params.textDocument.uri} invalidated virtual file: \{e}"
-      Right n => do
-        update LSPConf ({ virtualDocuments $= insert params.textDocument.uri (params.textDocument.version, n)})
-  logI Server "File \{show params.textDocument.uri} marked as dirty"
+  let uri = params.textDocument.uri
+  Just (oldVersion, content) <- gets LSPConf (lookup uri . virtualDocuments)
+    | Nothing => logW Channel "Ignoring a change for an unopened document"
+  when (params.textDocument.version > oldVersion) $
+    case changeDocument params.contentChanges (Just content) of
+      Left err => logE Server "Invalid document change for \{show uri}: \{err}"
+      Right source => do
+        update LSPConf
+          { dirtyFiles $= insert uri
+          , semanticTokensSentFiles $= delete uri
+          , virtualDocuments $= insert uri (params.textDocument.version, source)
+          }
+        ignore $ loadURI conf uri (Just params.textDocument.version)
 
 handleNotification TextDocumentDidClose params = whenActiveNotification $ \conf => do
   logI Channel "Received didClose notification for \{show params.textDocument.uri}"
