@@ -13,6 +13,7 @@ import Data.String
 import Language.LSP.Message
 import Language.LSP.Utils
 import Libraries.Data.PosMap
+import Libraries.Data.WithDefault
 import Libraries.Text.Bounded
 import Libraries.Text.Lexer.Tokenizer
 import Parser.Lexer.Source
@@ -67,9 +68,9 @@ toClientRange source loc =
 -- Local names may be stored as the same bare Name across shadowing binders.
 -- Require exactly one compiler binding and proof that every lexer occurrence
 -- of that spelling is covered by metadata before returning any edits.
-renameTarget : Ref MD Metadata => Ref ROpts REPLOpts =>
+localRenameTarget : Ref MD Metadata => Ref ROpts REPLOpts =>
                Position -> Core (Maybe (String, Range, List Range, List String))
-renameTarget (MkPosition line col) = do
+localRenameTarget (MkPosition line col) = do
   source <- getSource
   meta <- get MD
   pure $ do
@@ -100,6 +101,83 @@ renameTarget (MkPosition line col) = do
       Ident word => Just (word, (start token, end token))
       _ => Nothing
 
+TokenSpan : Type
+TokenSpan = (FilePos, FilePos)
+
+globalToken : WithBounds Token -> Maybe (String, TokenSpan, TokenSpan)
+globalToken tok =
+  case tok.val of
+    Ident word => Just (word, (start tok, end tok), (start tok, end tok))
+    DotSepIdent _ word =>
+      let (line, col) = end tok
+          wordStart = (line, col - cast (length (unpack word)))
+       in Just (word, (start tok, end tok), (wordStart, end tok))
+    _ => Nothing
+
+clauseHead : Term vars -> Maybe (Name, FC)
+clauseHead (Bind _ _ _ body) = clauseHead body
+clauseHead term = case getFn term of
+  Ref loc _ name => Just (name, loc)
+  _ => Nothing
+
+-- Only private declarations can be renamed with metadata from a single
+-- document. Workspace text search cannot establish cross-file name identity.
+globalRenameTarget : Ref Ctxt Defs => Ref MD Metadata => Ref ROpts REPLOpts =>
+                     Position -> Core (Maybe (String, Range, List Range, List String))
+globalRenameTarget (MkPosition line col) = do
+  source <- getSource
+  meta <- get MD
+  let fileLines = lines source
+  Just text <- pure (lineAt line fileLines) | Nothing => pure Nothing
+  True <- pure (col >= 0) | False => pure Nothing
+  Just sourceCol <- pure (sourceColumn (cast col) (unpack text)) | Nothing => pure Nothing
+  Right (_, tokens) <- pure (lex source) | _ => pure Nothing
+  let identifiers = mapMaybe globalToken tokens
+  Just (word, selected, suffix) <-
+    pure (find (\(_, _, (start, end)) => start <= (line, sourceCol) &&
+                                         (line, sourceCol) < end) identifiers)
+    | Nothing => pure Nothing
+  let inFile : NonEmptyFC -> Bool
+      inFile = (== meta.sourceIdent) . origin
+  let entries : List (NonEmptyFC, Name) = filter (inFile . fst) (toList meta.nameLocMap ++ meta.bindingLocs)
+  let heads = mapMaybe (\(loc, _, term) => do
+       guard (inFile loc)
+       (name, nameFC) <- clauseHead term
+       pure (name, isNonEmptyFC nameFC, startPos loc)) meta.lhsApps
+  let namesAt : TokenSpan -> TokenSpan -> List Name
+      namesAt token short =
+        let locations : List Name = mapMaybe (\(loc, name) =>
+              let span = (startPos loc, endPos loc) in
+              if span == token || span == short then Just name else Nothing) entries
+            clauses = mapMaybe (\(name, mloc, start) => do
+              guard (dropNS name == UN (Basic word))
+              guard (start == fst token || maybe False (\loc => inFile loc &&
+                   ((startPos loc, endPos loc) == token || (startPos loc, endPos loc) == short)) mloc)
+              pure name) heads
+         in nub (locations ++ clauses)
+  [target@(NS _ (UN (Basic root)))] <- pure (namesAt selected suffix) | _ => pure Nothing
+  True <- pure (root == word && any (\(loc, name, envSize, _) =>
+                                      inFile loc && name == target && envSize == 0) meta.tydecls)
+    | False => pure Nothing
+  defs <- get Ctxt
+  Just definition <- lookupCtxtExact target defs.gamma | Nothing => pure Nothing
+  Private <- pure (collapseDefault definition.visibility) | _ => pure Nothing
+  pure $ do
+    let candidates = map (\(_, span, edit) => (edit, namesAt span edit)) $
+                       filter (\(name, _, _) => name == word) identifiers
+    guard (all (\(_, names) => not (null names) &&
+                  (not (target `elem` names) || names == [target])) candidates)
+    selection <- toClientRange fileLines (meta.sourceIdent, fst suffix, snd suffix)
+    ranges <- traverse (\((start, end), _) => toClientRange fileLines (meta.sourceIdent, start, end)) $
+                filter ((== [target]) . snd) candidates
+    pure (word, selection, ranges, map (\(name, _, _) => name) identifiers)
+
+renameTarget : Ref Ctxt Defs => Ref MD Metadata => Ref ROpts REPLOpts =>
+               Position -> Core (Maybe (String, Range, List Range, List String))
+renameTarget pos = do
+  local <- localRenameTarget pos
+  maybe (globalRenameTarget pos) (pure . Just) local
+
 validNewName : String -> Bool
 validNewName name = case (unpack name, lex name) of
   (first :: _, Right ([], [token, _])) =>
@@ -109,7 +187,7 @@ validNewName name = case (unpack name, lex name) of
   _ => False
 
 export
-prepareRename : Ref MD Metadata => Ref ROpts REPLOpts =>
+prepareRename : Ref Ctxt Defs => Ref MD Metadata => Ref ROpts REPLOpts =>
                 PrepareRenameParams -> Core (Maybe (Range, String))
 prepareRename params = do
   target <- renameTarget params.position

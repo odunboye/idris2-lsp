@@ -50,7 +50,7 @@ def check(server, root):
     library = root / "Library.idr"
     library.write_text(
         "module Library\n\n||| A documented function\nexport\n"
-        "bump : Nat -> Nat\nbump n = S n\n"
+        "bump : Nat -> Nat\nbump n = S n\n\nexport\ntally : Nat\ntally = 1\n"
     )
     client = root / "Client.idr"
     text = (
@@ -59,6 +59,12 @@ def check(server, root):
         "sample : Nat\nsample = call 1\n\n"
         "shadow : Nat -> Nat\nshadow x = let x = S x in x\n\n"
         "unicode : Nat -> (String, Nat)\nunicode value = (\"😀\", value) -- value\n"
+    )
+    text += (
+        "\ntally : Nat -> Nat\ntally Z = 2\ntally (S rest) = rest\n"
+        "\nuseGlobal : Nat\nuseGlobal = Client.tally 0\n"
+        "\nuseExternal : Nat\nuseExternal = Library.tally\n"
+        "\nuseLocal : Nat\nuseLocal = let tally = 7 in tally\n"
     )
     client.write_text(text)
     (root / "sample.ipkg").write_text("package sample\nmodules = Client, Library\n")
@@ -130,7 +136,31 @@ def check(server, root):
     assert request("rename", 15, column, "call") is None
     assert request("rename", 15, column, "let") is None
     assert request("rename", 15, column, "Z") is None
-    assert request("rename", 9, 9, "newCall") is None
+    for line, col in [(5, 1), (6, 1), (9, 10)]:
+        assert request("prepareRename", line, col)["placeholder"] == "call"
+        edit = request("rename", line, col, "newCall")
+        actual = sorted(edit["changes"][uri], key=lambda e: e["range"]["start"]["line"])
+        assert actual == [
+            {"newText": "newCall", "range": location(client, 5, 0, 4)["range"]},
+            {"newText": "newCall", "range": location(client, 6, 0, 4)["range"]},
+            {"newText": "newCall", "range": location(client, 9, 9, 4)["range"]},
+        ], actual
+    assert request("rename", 6, 10, "newBump") is None  # Imported declaration.
+    def find_line(prefix):
+        return next(i for i, line in enumerate(text.splitlines()) if line.startswith(prefix))
+
+    use = find_line("useGlobal = ")
+    column = len("useGlobal = Client.")
+    edit = request("rename", use, column + 1, "newTally")
+    assert edit is not None, "qualified use did not resolve to Client.tally"
+    actual = sorted(edit["changes"][uri], key=lambda e: e["range"]["start"]["line"])
+    assert actual == [
+        {"newText": "newTally", "range": location(client, find_line("tally : "), 0, 5)["range"]},
+        {"newText": "newTally", "range": location(client, find_line("tally Z "), 0, 5)["range"]},
+        {"newText": "newTally", "range": location(client, find_line("tally (S "), 0, 5)["range"]},
+        {"newText": "newTally", "range": location(client, use, column, 5)["range"]},
+    ], actual
+
 
     send(server, "textDocument/didChange", {
         "textDocument": {"uri": uri, "version": 2},
