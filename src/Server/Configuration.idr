@@ -14,6 +14,7 @@ import Data.SortedSet
 import Language.LSP.CodeAction
 import Language.LSP.Completion.Info
 import Language.LSP.Message.CodeAction
+import Language.LSP.Message.Diagnostics
 import Language.LSP.Message.Hover
 import Language.LSP.Message.Initialize
 import Language.LSP.Message.Location
@@ -59,6 +60,8 @@ record LSPConfiguration where
   searchLimit : Nat
   ||| List of quickfixes to be send in addition to other code actions
   quickfixes : List CodeAction
+  unresolvedImports : List (ModuleIdent, Name, Diagnostic)
+  importRoots : List String
   ||| Cached code actions by position
   cachedActions : PosMap (Range, IdrisAction, List CodeAction)
   ||| Cached hovers
@@ -96,6 +99,8 @@ defaultConfig =
     , semanticTokensSentFiles = empty
     , searchLimit             = 5
     , quickfixes              = []
+    , unresolvedImports       = []
+    , importRoots             = []
     , cachedActions           = empty
     , cachedHovers            = empty
     , nextRequestId           = 0

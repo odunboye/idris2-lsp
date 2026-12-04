@@ -227,16 +227,17 @@ def timed_out(_signal, _frame):
     raise TimeoutError("No response from Idris LSP")
 
 
-signal.signal(signal.SIGALRM, timed_out)
-signal.alarm(45)
-executable = Path(sys.argv[1]).resolve()
-with tempfile.TemporaryDirectory() as directory:
-    root = Path(directory).resolve()
-    with subprocess.Popen([str(executable)], cwd=root, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE) as server:
-        try:
-            check(server, root)
-        finally:
-            if server.poll() is None:
-                server.kill()
-print("Navigation and rename verified")
+if __name__ == "__main__":
+    signal.signal(signal.SIGALRM, timed_out)
+    signal.alarm(45)
+    executable = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        with subprocess.Popen([str(executable)], cwd=root, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as server:
+            try:
+                check(server, root)
+            finally:
+                if server.poll() is None:
+                    server.kill()
+    print("Navigation and rename verified")

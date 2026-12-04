@@ -75,6 +75,7 @@ findQuickfix : Ref LSPConf LSPConfiguration
             -> (uri : URI)
             -> Error
             -> Core ()
+findQuickfix caps uri (Fatal err) = findQuickfix caps uri err
 findQuickfix caps uri (WhenUnifying fc _ _ x y err) = findQuickfix caps uri err
 findQuickfix caps uri (InType _ _ err) = findQuickfix caps uri err
 findQuickfix caps uri (InCon _ err) = findQuickfix caps uri err
@@ -126,10 +127,15 @@ findQuickfix caps uri err@(NotTotal fc n _) =
     let textEdit = MkTextEdit range "covering\n"
     let codeAction = buildQuickfix uri "Add covering annotation" diagnostic textEdit
     update LSPConf ({ quickfixes $= (codeAction ::) })
+findQuickfix caps uri err@(UndefinedName fc name@(UN _)) = do
+  Just (PhysicalIdrSrc mod, _, _) <- pure (isNonEmptyFC fc) | _ => pure ()
+  diagnostic <- errorToDiagnostic caps uri Nothing err
+  update LSPConf { unresolvedImports $= ((mod, name, diagnostic) ::) }
 findQuickfix caps uri (MaybeMisspelling err ns) =
-  whenJust (isNonEmptyFC =<< getErrorLoc err) $ \fc => do
-    diagnostic <- errorToDiagnostic caps uri Nothing err
-    let range = cast fc
-    let codeActions = map (\n => buildQuickfix uri "Replace with \{show n}" diagnostic (MkTextEdit range n)) . forget $ ns
-    update LSPConf ({ quickfixes $= (codeActions ++) })
+  do findQuickfix caps uri err
+     whenJust (isNonEmptyFC =<< getErrorLoc err) $ \fc => do
+       diagnostic <- errorToDiagnostic caps uri Nothing err
+       let range = cast fc
+       let codeActions = map (\n => buildQuickfix uri "Replace with \{show n}" diagnostic (MkTextEdit range n)) . forget $ ns
+       update LSPConf ({ quickfixes $= (codeActions ++) })
 findQuickfix _ _ _ = pure ()

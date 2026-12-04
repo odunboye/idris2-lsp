@@ -67,6 +67,14 @@ Server options that can be set via the `initializationOptions` object in the ini
 |`fullNamespace`|`boolean`|Show full namespace in hovers|
 |`briefCompletions`|`boolean`|Insert only function name for completions|
 
+## Add Import quick fix
+
+Use the editor's code-action picker at an undefined name in an open `.idr`
+file. **Add import** lists exact exported names and their types from
+compiled modules in the active package and its dependencies. Compile local
+modules first so their exports are available. This action uses versioned
+document edits when the client supports them.
+
 ## Code Actions Filters
 As per specification, client can filter requested code actions with the `context.only` field in the request parameters.
 The following table specifies the list of keys that enable each code actions. A `null` field enables all actions, while an empty array disables all actions.

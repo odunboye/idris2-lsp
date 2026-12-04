@@ -73,6 +73,7 @@ import Server.Diagnostics
 import Server.Folders
 import Server.Log
 import Server.QuickFix
+import Server.AddImport
 import Server.Response
 import Server.SemanticTokens
 import Server.Utils
@@ -258,7 +259,7 @@ loadURI conf uri version = do
   logI Server "Loading file \{show uri}"
   defs <- get Ctxt
   let extraDirs = defs.options.dirs.extra_dirs
-  update LSPConf { openFile := Nothing, errorFiles $= delete uri }
+  update LSPConf { openFile := Nothing, unresolvedImports := [], importRoots := [], errorFiles $= delete uri }
   update ROpts { evalResultName := Nothing }
   resetContext (Virtual Interactive)
   let fpath = uriPathToSystemPath uri.path
@@ -303,7 +304,9 @@ loadURI conf uri version = do
     update LSPConf { errorFiles $= insert uri }
   update LSPConf { openFile := Just (uri, fromMaybe 0 docVersion) }
   let caps = (publishDiagnostics <=< textDocument) . capabilities $ conf
-  update LSPConf ({ quickfixes := [], cachedActions := empty, cachedHovers := empty })
+  root <- ttcBuildDirectory
+  packages <- extraSearchDirectories
+  update LSPConf ({ quickfixes := [], unresolvedImports := [], importRoots := root :: packages, cachedActions := empty, cachedHovers := empty })
   traverse_ (findQuickfix caps uri) errs
   defs <- get Ctxt
   session <- getSession
@@ -532,14 +535,14 @@ handleRequest TextDocumentDeclaration params = whenActiveRequest $ \conf => do
 
 handleRequest TextDocumentCodeAction params = whenActiveRequest $ \conf => do
   logI Channel "Received codeAction request for \{show params.textDocument.uri}"
+  let quickfix = maybe True (CodeActionKind.QuickFix `elem`) params.context.only
   withURI conf params.textDocument.uri Nothing
-    (do quickfixActions <- if maybe True (CodeActionKind.QuickFix `elem`) params.context.only
-                              then map Just <$> gets LSPConf quickfixes
-                              else pure []
-        pure $ pure $ make $ flatten (map Just !(versionedActions conf params.textDocument.uri (catMaybes quickfixActions))))
-    (do quickfixActions <- if maybe True (CodeActionKind.QuickFix `elem`) params.context.only
-                              then map Just <$> gets LSPConf quickfixes
-                              else pure []
+    (do imports <- if quickfix then addImportActions conf params else pure []
+        actions <- if quickfix then gets LSPConf quickfixes else pure []
+        safe <- versionedActions conf params.textDocument.uri actions
+        pure $ pure $ make $ flatten (map Just (imports ++ safe)))
+    (do imports <- if quickfix then addImportActions conf params else pure []
+        quickfixActions <- if quickfix then map Just <$> gets LSPConf quickfixes else pure []
         exprSearchActions <- map Just <$> exprSearch params
         splitAction <- caseSplit params
         lemmaAction <- makeLemma params
@@ -553,7 +556,7 @@ handleRequest TextDocumentCodeAction params = whenActiveRequest $ \conf => do
                        ++ [splitAction, lemmaAction, withAction, clauseAction, makeCaseAction]
                        ++ introActions ++ generateDefActions ++ generateDefNextActions
         safe <- versionedActions conf params.textDocument.uri (catMaybes actions)
-        pure $ pure $ make $ flatten (map Just safe))
+        pure $ pure $ make $ flatten (map Just (imports ++ safe)))
     where
       flatten : List (Maybe CodeAction) -> List (OneOf [Command, CodeAction])
       flatten [] = []

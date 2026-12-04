@@ -9,6 +9,7 @@ allTests = MkTestPool "Messages" [] Nothing
   [ "messages001"
   , "navigation"
   , "formatting"
+  , "add-import"
   ]
 
 main : IO ()
