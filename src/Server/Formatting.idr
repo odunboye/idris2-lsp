@@ -269,29 +269,29 @@ nsNormalizeImports linesIn = go False [] [] linesIn
                                         else acc
                            in go False [] (x :: acc') xs
 
+signatureName : Line -> Maybe (List Char, List Char)
+signatureName l =
+  if isSigKeyword l.trimmed || null l.trimmed
+     then Nothing
+     else case l.trimmed of
+            ('(' :: rest) =>
+              let opCs = takeWhile isSymChar rest
+                  aft  = drop (length opCs) rest
+               in case aft of
+                    (')' :: ' ' :: ':' :: ' ' :: _) =>
+                      if null opCs then Nothing else Just (l.ws, opCs)
+                    _ => Nothing
+            _ =>
+              let ident = identChars l.trimmed
+                  rest  = drop (length ident) l.trimmed
+               in if null ident then Nothing
+                  else case rest of
+                    (' ' :: ':' :: ' ' :: _) => Just (l.ws, ident)
+                    _ => Nothing
+
 nsRemoveSigDefBlank : List Line -> List Line
 nsRemoveSigDefBlank input = go input []
   where
-    getSigName : Line -> Maybe (List Char, List Char)
-    getSigName l =
-      if isSigKeyword l.trimmed || null l.trimmed
-         then Nothing
-         else case l.trimmed of
-                ('(' :: rest) =>
-                  let opCs = takeWhile isSymChar rest
-                      aft  = drop (length opCs) rest
-                   in case aft of
-                        (')' :: ' ' :: ':' :: ' ' :: _) =>
-                          if null opCs then Nothing else Just (l.ws, opCs)
-                        _ => Nothing
-                _ =>
-                  let ident = identChars l.trimmed
-                      rest  = drop (length ident) l.trimmed
-                   in if null ident then Nothing
-                      else case rest of
-                        (' ' :: ':' :: ' ' :: _) => Just (l.ws, ident)
-                        _ => Nothing
-
     isDefFor : List Char -> List Char -> Line -> Bool
     isDefFor wsChars identCs l =
       if isOpName identCs
@@ -338,7 +338,7 @@ nsRemoveSigDefBlank input = go input []
               case rest of
                 [] => False
                 _  => True
-            else case getSigName x of
+            else case signatureName x of
                    Nothing => False
                    Just (wsChars, identCs) =>
                      case rest of
@@ -352,25 +352,7 @@ nsEnsureBlankBetweenDefs : List Line -> List Line
 nsEnsureBlankBetweenDefs linesIn = go linesIn Nothing False
   where
     getSigName : Line -> Maybe (List Char)
-    getSigName l =
-      if not (null l.ws) then Nothing
-      else if isSigKeyword l.trimmed || null l.trimmed
-         then Nothing
-         else case l.trimmed of
-                ('(' :: rest) =>
-                  let opCs = takeWhile isSymChar rest
-                      aft  = drop (length opCs) rest
-                   in case aft of
-                        (')' :: ' ' :: ':' :: ' ' :: _) =>
-                          if null opCs then Nothing else Just opCs
-                        _ => Nothing
-                _ =>
-                  let ident = identChars l.trimmed
-                      rest  = drop (length ident) l.trimmed
-                   in if null ident then Nothing
-                      else case rest of
-                        (' ' :: ':' :: ' ' :: _) => Just ident
-                        _ => Nothing
+    getSigName l = if null l.ws then map snd (signatureName l) else Nothing
 
     getDefName : Line -> Maybe (List Char)
     getDefName l =
@@ -654,6 +636,8 @@ nsAlignDefEquals linesIn = go linesIn
     isDefLine : Line -> Bool
     isDefLine l =
       not (any (\pfx => charsStartsWith pfx l.trimmed) excludePrefixes)
+      && not (isSigKeyword l.trimmed)
+      && isNothing (signatureName l)
       && not (null l.trimmed)
       && isJust (splitAtEq l)
 
@@ -688,9 +672,7 @@ nsAlignDefEquals linesIn = go linesIn
     go (x :: xs) =
       if isDefLine x
          then let (group, rest) = collectGroup x xs
-               in if length group > 1
-                     then alignGroup group ++ go rest
-                     else x :: go xs
+               in alignGroup group ++ go rest
          else x :: go xs
 
 rfTryFieldEq : List Char -> List Char -> Maybe (String, String)

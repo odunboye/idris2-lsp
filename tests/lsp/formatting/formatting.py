@@ -112,6 +112,15 @@ def check(server, root):
          "module Main\n\npair : (Nat, Nat)\npair = (1, 2)\n")
     full("module Main\n\napply f x = f$x\nmapIt f x = f<$>x\n",
          "module Main\n\napply f x = f $ x\n\nmapIt f x = f<$>x\n")
+    proof = ("module Main\n\nappendNilRight : (xs : List a) -> xs ++ [] = xs\n"
+             "appendNilRight xs")
+    expected = proof + " = ?appendNilRight_rhs\n"
+    full(proof + "                          = ?appendNilRight_rhs\n", expected)
+    full(proof + " = ?appendNilRight_rhs", expected)
+    full("module Main\n\ncount : List Nat -> Nat\ncount [] = 0\n"
+         "count (x :: xs) = S (count xs)\n",
+         "module Main\n\ncount : List Nat -> Nat\ncount []        = 0\n"
+         "count (x :: xs) = S (count xs)\n")
     options["insertFinalNewline"] = False
     full("module Main\r\n\r\npair : (Nat,Nat)\r\npair = (1,2)",
          "module Main\r\n\r\npair : (Nat, Nat)\r\npair = (1, 2)")
