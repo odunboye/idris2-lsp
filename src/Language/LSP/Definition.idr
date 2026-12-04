@@ -198,17 +198,23 @@ gotoImportDefinition uri line col = do
 -- If a simple annotation has overwritten its own name, the typed metadata
 -- still identifies the exact global reference there.
 navigationName : Ref Ctxt Defs => Ref MD Metadata => Ref ROpts REPLOpts =>
-                 Position -> NonEmptyFC -> Name -> Core Name
+                 Position -> NonEmptyFC -> Name -> Core (Maybe Name)
 navigationName pos bounds name@(UN _) = do
   bindings <- gets MD bindingLocs
-  if not ((bounds, name) `elem` bindings) then pure name else do
+  if not ((bounds, name) `elem` bindings) then pure (Just name) else do
     let spelling = identifierAtPosition pos !getSource
-    if spelling == show (dropNS name) then pure name else do
-      Just (_, _, Ref _ _ ref) <- findTypeAt (\loc, (n, _, _) => loc == bounds && n == name)
-        | _ => pure name
-      full <- getFullName ref
-      if spelling == show (dropNS full) then pure full else pure name
-navigationName _ _ name = pure name
+    if spelling == show (dropNS name) then pure (Just name) else do
+      typed <- findTypeAt (\loc, (n, _, _) => loc == bounds && n == name)
+      case typed of
+        Just (_, _, Ref _ _ ref) => do
+          full <- getFullName ref
+          pure (Just (if spelling == show (dropNS full) then full else name))
+        -- Primitive types have no source declaration. The recorded name
+        -- belongs to the binder, whose span also covers this annotation.
+        Just (_, _, PrimVal _ (PrT primitive)) =>
+          pure (if spelling == show primitive then Nothing else Just name)
+        _ => pure (Just name)
+navigationName _ _ name = pure (Just name)
 
 export
 gotoDefinition : Ref Ctxt Defs
@@ -248,7 +254,8 @@ gotoDefinition params = do
           else do
             logD GotoDefinition "Trying import resolution"
             gotoImportDefinition params.textDocument.uri line col
-  name <- navigationName params.position bounds recorded
+  Just name <- navigationName params.position bounds recorded
+    | Nothing => pure Nothing
   logI GotoDefinition "Found name \{show name}"
 
   Nothing <- findTypeAt $ anyWithName name $ within (line, col)
@@ -310,7 +317,8 @@ gotoDeclaration params = do
   nameLocs <- gets MD nameLocMap
   let Just (bounds, recorded) = findPointInTreeLoc (line, col) nameLocs
     | Nothing => pure Nothing
-  name <- navigationName params.position bounds recorded
+  Just name <- navigationName params.position bounds recorded
+    | Nothing => pure Nothing
   logI GotoDefinition "Declaration: found name \{show name}"
 
   -- Check if it's a global name

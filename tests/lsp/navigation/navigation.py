@@ -66,6 +66,10 @@ def check(server, root):
         "\nuseExternal : Nat\nuseExternal = Library.tally\n"
         "\nuseLocal : Nat\nuseLocal = let tally = 7 in tally\n"
         "\nannotated : (amount : Nat) -> Nat\nannotated amount = amount\n"
+        "\nflag : (enabled : Bool) -> Bool\nflag enabled = enabled\n"
+        "\nitems : (entries : List Nat) -> List Nat\nitems entries = entries\n"
+        "\nmessage : (textValue : String) -> String\nmessage textValue = textValue\n"
+        "\nnumber : (numericValue : Int) -> Int\nnumber numericValue = numericValue\n"
     )
     client.write_text(text)
     (root / "sample.ipkg").write_text("package sample\nmodules = Client, Library\n")
@@ -111,11 +115,22 @@ def check(server, root):
         send(server, f"textDocument/{kind}", params, request_id)
         return receive(server, request_id)
 
-    annotation = next(i for i, row in enumerate(text.splitlines()) if row.startswith("annotated :"))
-    nat_col = text.splitlines()[annotation].index("Nat") + 1
-    for action in ("definition", "declaration"):
-        target = request(action, annotation, nat_col)
-        assert target and target["uri"].endswith("/Prelude/Types.idr"), target
+    lines = text.splitlines()
+    for function, type_name, source_file in (
+        ("annotated", "Nat", "/Prelude/Types.idr"),
+        ("flag", "Bool", "/Prelude/Basics.idr"),
+        ("items", "List", "/Prelude/Basics.idr"),
+        ("message", "String", None),
+        ("number", "Int", None),
+    ):
+        annotation = next(i for i, row in enumerate(lines) if row.startswith(f"{function} :"))
+        column = lines[annotation].index(type_name) + 1
+        for action in ("definition", "declaration"):
+            target = request(action, annotation, column)
+            if source_file is None:
+                assert target is None, (type_name, action, target)
+            else:
+                assert target and target["uri"].endswith(source_file), (type_name, action, target)
 
     assert request("documentLink", 0, 0) is None
 
