@@ -538,10 +538,12 @@ handleRequest TextDocumentCodeAction params = whenActiveRequest $ \conf => do
   let quickfix = maybe True (CodeActionKind.QuickFix `elem`) params.context.only
   withURI conf params.textDocument.uri Nothing
     (do imports <- if quickfix then addImportActions conf params else pure []
+        duplicates <- removeDuplicateImports conf params
         actions <- if quickfix then gets LSPConf quickfixes else pure []
         safe <- versionedActions conf params.textDocument.uri actions
-        pure $ pure $ make $ flatten (map Just (imports ++ safe)))
+        pure $ pure $ make $ flatten (map Just (imports ++ duplicates ++ safe)))
     (do imports <- if quickfix then addImportActions conf params else pure []
+        duplicates <- removeDuplicateImports conf params
         quickfixActions <- if quickfix then map Just <$> gets LSPConf quickfixes else pure []
         exprSearchActions <- map Just <$> exprSearch params
         splitAction <- caseSplit params
@@ -556,7 +558,7 @@ handleRequest TextDocumentCodeAction params = whenActiveRequest $ \conf => do
                        ++ [splitAction, lemmaAction, withAction, clauseAction, makeCaseAction]
                        ++ introActions ++ generateDefActions ++ generateDefNextActions
         safe <- versionedActions conf params.textDocument.uri (catMaybes actions)
-        pure $ pure $ make $ flatten (map Just (imports ++ safe)))
+        pure $ pure $ make $ flatten (map Just (imports ++ duplicates ++ safe)))
     where
       flatten : List (Maybe CodeAction) -> List (OneOf [Command, CodeAction])
       flatten [] = []
@@ -642,9 +644,12 @@ handleRequest TextDocumentCompletion params = whenActiveRequest $ \conf => do
     unless !(gets LSPConf (isJust . lookup uri . completionCache)) $ do
       names <- completionNames
       update LSPConf {completionCache $= insert uri names}
+    imports <- autoImportItems params
     case !(completion params) of
-      Nothing => pure $ pure $ make MkNull
-      Just cs => pure $ pure $ make cs
+      Nothing => if null imports
+                    then pure $ pure $ make MkNull
+                    else pure $ pure $ make (MkCompletionList True imports)
+      Just cs => pure $ pure $ make (MkCompletionList cs.isIncomplete (cs.items ++ imports))
 
 handleRequest TextDocumentDocumentLink params = whenActiveRequest $ \conf => do
   -- TODO: still unimplemented, but send empty message to avoid errors

@@ -1,6 +1,8 @@
 module Server.QuickFix
 
 import Core.Context
+import Core.Context.Context
+import Core.Name
 import Core.Core
 import Core.Env
 import Core.FC
@@ -65,6 +67,56 @@ buildQuickfix uri msg diagnostic edit = MkCodeAction
   , data_       = Nothing
   }
 
+-- The whole right-hand side of a parameterless definition has the declared
+-- type. Restrict stubs to that case, with no local environment to reconstruct.
+defineMissingValue : Ref LSPConf LSPConfiguration =>
+                     Ref Ctxt Defs => Ref Syn SyntaxInfo => Ref ROpts REPLOpts =>
+                     Maybe PublishDiagnosticsClientCapabilities ->
+                     URI -> Name -> Error -> Core ()
+defineMissingValue caps uri enclosing err@(UndefinedName loc name@(UN (Basic short))) = do
+  Just fc <- pure (isNonEmptyFC loc) | Nothing => pure ()
+  line <- getSourceLine (startLine fc + 1)
+  True <- pure (line == Just (show (dropNS enclosing) ++ " = " ++ short)) | False => pure ()
+  defs <- get Ctxt
+  Just def <- lookupCtxtExact enclosing defs.gamma | Nothing => pure ()
+  Just decl <- pure (isNonEmptyFC def.location) | Nothing => pure ()
+  True <- pure (origin decl == origin fc && startCol decl == 0 && startLine decl < startLine fc)
+    | False => pure ()
+  previous <- getSourceLine (startLine decl)
+  let False = maybe False (isPrefixOf "|||" . trim) previous | True => pure ()
+  case def.type of
+    Bind _ _ (Pi _ _ _ _) _ => pure ()
+    ty => do
+      rendered <- pshow [] ty
+      diagnostic <- errorToDiagnostic caps uri Nothing err
+      let pos = MkPosition (startLine decl) 0
+      let stub = short ++ " : " ++ rendered ++ "\n" ++ short ++ " = ?" ++ short ++ "_rhs\n\n"
+      let action = buildQuickfix uri ("Create definition " ++ short) diagnostic
+                                  (MkTextEdit (MkRange pos pos) stub)
+      update LSPConf { quickfixes $= ({isPreferred := Nothing} action ::) }
+defineMissingValue caps uri enclosing (MaybeMisspelling err _) =
+  defineMissingValue caps uri enclosing err
+defineMissingValue _ _ _ _ = pure ()
+
+qualifyNameActions : Ref LSPConf LSPConfiguration =>
+                     Ref Ctxt Defs => Ref Syn SyntaxInfo => Ref ROpts REPLOpts =>
+                     Maybe PublishDiagnosticsClientCapabilities ->
+                     URI -> Error -> FC -> List Name -> Core ()
+qualifyNameActions caps uri err loc names = do
+  Just fc <- pure (isNonEmptyFC loc) | Nothing => pure ()
+  True <- pure (startLine fc == endLine fc) | False => pure ()
+  Just line <- getSourceLine (startLine fc + 1) | Nothing => pure ()
+  let token = strSubstr (cast (startCol fc)) (cast (endCol fc - startCol fc)) line
+  let qualified = filter (\case NS _ (UN (Basic name)) => name == token; _ => False)
+                         (nub names)
+  if length qualified < 2 then pure () else do
+    diagnostic <- errorToDiagnostic caps uri Nothing err
+    let actions = map (\name =>
+          { isPreferred := Nothing } $
+          buildQuickfix uri ("Qualify as " ++ show name) diagnostic
+                        (MkTextEdit (cast fc) (show name))) qualified
+    update LSPConf { quickfixes $= (actions ++) }
+
 export
 findQuickfix : Ref LSPConf LSPConfiguration
             => Ref Ctxt Defs
@@ -80,7 +132,9 @@ findQuickfix caps uri (WhenUnifying fc _ _ x y err) = findQuickfix caps uri err
 findQuickfix caps uri (InType _ _ err) = findQuickfix caps uri err
 findQuickfix caps uri (InCon _ err) = findQuickfix caps uri err
 findQuickfix caps uri (InLHS _ _ err) = findQuickfix caps uri err
-findQuickfix caps uri (InRHS _ _ err) = findQuickfix caps uri err
+findQuickfix caps uri (InRHS _ enclosing err) = do
+  findQuickfix caps uri err
+  defineMissingValue caps uri enclosing err
 findQuickfix caps uri err@(PatternVariableUnifies fc fct env n tm) =
   whenJust (isNonEmptyFC fct) $ \fc => do
     diagnostic <- errorToDiagnostic caps uri Nothing err
@@ -127,6 +181,13 @@ findQuickfix caps uri err@(NotTotal fc n _) =
     let textEdit = MkTextEdit range "covering\n"
     let codeAction = buildQuickfix uri "Add covering annotation" diagnostic textEdit
     update LSPConf ({ quickfixes $= (codeAction ::) })
+findQuickfix caps uri err@(AmbiguousName loc names) =
+  qualifyNameActions caps uri err loc names
+findQuickfix caps uri err@(AmbiguousElab loc _ alternatives) = do
+  names <- traverse (\(gamma, term) => case term of
+    Ref _ _ name => Just <$> full gamma name
+    _ => pure Nothing) alternatives
+  qualifyNameActions caps uri err loc (catMaybes names)
 findQuickfix caps uri err@(UndefinedName fc name@(UN _)) = do
   Just (PhysicalIdrSrc mod, _, _) <- pure (isNonEmptyFC fc) | _ => pure ()
   diagnostic <- errorToDiagnostic caps uri Nothing err

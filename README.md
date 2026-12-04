@@ -75,6 +75,16 @@ compiled modules in the active package and its dependencies. Compile local
 modules first so their exports are available. This action uses versioned
 document edits when the client supports them.
 
+The picker can also amend a single-line selective or hiding import. For an
+ambiguous bare name, it offers qualified alternatives. A missing value used
+as the entire right-hand side of a parameterless definition can be scaffolded
+from the enclosing declaration's type.
+
+Explicit completion requests with at least three identifier characters can
+include unimported exports. Accepting one adds the import as a completion
+edit. The Organize Imports action removes duplicate imports with identical
+specifications.
+
 ## Code Actions Filters
 As per specification, client can filter requested code actions with the `context.only` field in the request parameters.
 The following table specifies the list of keys that enable each code actions. A `null` field enables all actions, while an empty array disables all actions.

@@ -20,6 +20,7 @@ import Idris.Syntax
 import Idris.Syntax.TTC
 import Language.LSP.Message
 import Language.LSP.Utils
+import Language.LSP.VirtualDocument
 import Language.JSON
 import Libraries.Data.NameMap
 import Libraries.Data.WithDefault
@@ -47,8 +48,8 @@ ttcModules dir components (S depth) = do
            then pure []
            else ttcModules path (entry :: components) depth
 
-exactExports : List Name -> (ModuleIdent, String) -> Core (List (Name, String))
-exactExports wanted (mod, artifact) = catch scan (const (pure []))
+matchingExports : (Name -> Bool) -> (ModuleIdent, String) -> Core (List (Name, String))
+matchingExports matches (mod, artifact) = catch scan (const (pure []))
   where
     scan : Core (List (Name, String))
     scan = do
@@ -60,7 +61,7 @@ exactExports wanted (mod, artifact) = catch scan (const (pure []))
         | Nothing => pure []
       put Syn syntax
       defs <- get Ctxt
-      let candidates = filter (\name => isUserName name && (dropNS name `elem` wanted))
+      let candidates = filter (\name => isUserName name && matches (dropNS name))
                               (NameMap.keys (namesResolvedAs defs.gamma))
       map catMaybes $ traverse (\name => do
         Just def <- lookupCtxtExact name defs.gamma | Nothing => pure Nothing
@@ -89,6 +90,57 @@ importEdit header source mod =
    in MkTextEdit (MkRange pos pos)
         ((if atEOF then newline else "") ++ "import " ++ show mod ++ newline)
 
+readImportHeader : Ref Ctxt Defs => Ref ROpts REPLOpts =>
+                   URI -> String -> Core (Maybe Module)
+readImportHeader uri source = do
+  let filename = uriPathToSystemPath uri.path
+  if not (isSuffixOf ".idr" filename) then pure Nothing else do
+    live <- get Ctxt
+    catch (do initial <- initDefs
+              c <- newRef Ctxt (the Defs ({options := live.options} initial))
+              origin <- ctxtPathToNS {c} filename
+              Just <$> readHeaderSource {c} filename origin source)
+          (const (pure Nothing))
+
+importModules : Ref LSPConf LSPConfiguration => Core (List (ModuleIdent, String))
+importModules = do
+  roots <- gets LSPConf importRoots
+  nubBy (\a, b => fst a == fst b) . concat <$>
+    traverse (\root => ttcModules root [] 32) roots
+
+allowName : ModuleIdent -> Name -> Import -> Maybe Import
+allowName mod name imp = do
+  guard (imp.path == mod)
+  case imp.spec of
+    Explicit names =>
+      if any (\(original, alias) => dropNS original == name || map dropNS alias == Just name) names
+        then Nothing
+        else Just ({spec := Explicit (names ++ [(name, Nothing)])} imp)
+    Hiding names =>
+      let remaining = filter (\n => dropNS n /= name) names in
+      if length remaining == length names then Nothing
+         else Just ({spec := if null remaining then Unrestricted else Hiding remaining} imp)
+    Unrestricted => Nothing
+
+editImport : String -> Name -> ModuleIdent -> Import -> Maybe TextEdit
+editImport source name mod imp = do
+  updated <- allowName mod name imp
+  fc <- isNonEmptyFC imp.loc
+  -- Rewriting the parsed import preserves aliases and selections. Keep
+  -- comments and unusual multiline formatting under the user's control.
+  guard (startLine fc == endLine fc)
+  line <- head' (drop (cast (startLine fc)) (lines source))
+  guard (not (isInfixOf "{-" line))
+  pure (MkTextEdit (cast fc) (show updated))
+
+importChange : Module -> String -> ModuleIdent -> Name -> Maybe (String, TextEdit)
+importChange header source mod name =
+  case filter (\imp => imp.path == mod) header.imports of
+    [] => Just ("Add import " ++ show mod, importEdit header source mod)
+    [imp] => map ("Import " ++ show name ++ " from " ++ show mod,) (editImport source name mod imp)
+    _ => Nothing
+
+
 export
 addImportActions : Ref LSPConf LSPConfiguration =>
                    Ref Ctxt Defs =>
@@ -103,38 +155,100 @@ addImportActions conf params = do
   candidates <- filter (\(_, _, diagnostic) => overlaps params.range diagnostic) <$>
                    gets LSPConf unresolvedImports
   if null candidates then pure [] else do
-    let filename = uriPathToSystemPath uri.path
-    if not (isSuffixOf ".idr" filename) then pure [] else do
-      live <- get Ctxt
-      header <- catch (do initial <- initDefs
-                          c <- newRef Ctxt (the Defs ({options := live.options} initial))
-                          origin <- ctxtPathToNS {c} filename
-                          Just <$> readHeaderSource {c} filename origin source)
-                      (const (pure Nothing))
-      Just header <- pure header | Nothing => pure []
-      let pending = mapMaybe (\(mod, name, diagnostic) =>
-                        if mod == header.moduleNS then Just (name, diagnostic) else Nothing) candidates
-      let wanted = nub (map fst pending)
-      if null wanted then pure [] else do
-        roots <- gets LSPConf importRoots
-        modules <- nubBy (\a, b => fst a == fst b) . concat <$>
-                     traverse (\root => ttcModules root [] 32) roots
-        let imported = header.moduleNS :: map path header.imports
-        let available = filter (\(mod, _) => not (mod `elem` imported)) modules
-        map concat $ traverse (\candidate@(mod, _) => do
-          matches <- exactExports wanted candidate
-          pure $ mapMaybe (\(name, ty) => do
-            diagnostic <- lookup name pending
-            let edit = importEdit header source mod
-            let document = MkOptionalVersionedTextDocumentIdentifier uri (Just version)
-            let changed = MkTextDocumentEdit document [make edit]
-            pure $ MkCodeAction
-              { title = "Add import " ++ show mod ++ " (" ++ show name ++ " : " ++ ty ++ ")"
-              , kind = Just QuickFix
-              , diagnostics = Just [diagnostic]
-              , isPreferred = Nothing
-              , disabled = Nothing
-              , edit = Just (MkWorkspaceEdit Nothing (Just [make changed]) Nothing)
-              , command = Nothing
-              , data_ = Nothing
-              }) (nub matches)) available
+    Just header <- readImportHeader uri source | Nothing => pure []
+    let pending = mapMaybe (\(mod, name, diagnostic) =>
+                      if mod == header.moduleNS then Just (name, diagnostic) else Nothing) candidates
+    let wanted = nub (map fst pending)
+    if null wanted then pure [] else do
+      modules <- importModules
+      let available = filter (\(mod, _) => mod /= header.moduleNS) modules
+      map concat $ traverse (\candidate@(mod, _) => do
+        matches <- matchingExports (`elem` wanted) candidate
+        pure $ mapMaybe (\(name, ty) => do
+          diagnostic <- lookup name pending
+          (title, edit) <- importChange header source mod name
+          let document = MkOptionalVersionedTextDocumentIdentifier uri (Just version)
+          let changed = MkTextDocumentEdit document [make edit]
+          pure $ MkCodeAction
+            { title = title ++ " (" ++ show name ++ " : " ++ ty ++ ")"
+            , kind = Just QuickFix
+            , diagnostics = Just [diagnostic]
+            , isPreferred = Nothing
+            , disabled = Nothing
+            , edit = Just (MkWorkspaceEdit Nothing (Just [make changed]) Nothing)
+            , command = Nothing
+            , data_ = Nothing
+            }) (nub matches)) available
+
+export
+autoImportItems : Ref LSPConf LSPConfiguration =>
+                  Ref Ctxt Defs => Ref ROpts REPLOpts =>
+                  CompletionParams -> Core (List CompletionItem)
+autoImportItems params = do
+  -- Avoid scanning installed modules on automatic continuation requests.
+  let Just Invoked = map triggerKind params.context | _ => pure []
+  let uri = params.textDocument.uri
+  Just (_, source) <- gets LSPConf (lookup uri . virtualDocuments) | Nothing => pure []
+  let word = identifierAtPosition params.position source
+  let True = length (unpack word) >= 3 && all isAlphaNum (unpack word) | False => pure []
+  Just line <- pure (head' (drop (cast params.position.line) (lines source))) | Nothing => pure []
+  let False = any (`isInfixOf` line) (the (List String) ["--", "{-", "\""]) | True => pure []
+  Just header <- readImportHeader uri source | Nothing => pure []
+  let True = maybe True (\fc => endLine fc < params.position.line)
+                        (isNonEmptyFC header.headerLoc) | False => pure []
+  modules <- importModules
+  let imported = header.moduleNS :: map path header.imports
+  let available = filter (\(mod, _) => not (mod `elem` imported)) modules
+  candidates <- map concat $ traverse (\candidate@(mod, _) => do
+     matches <- matchingExports (isPrefixOf word . show) candidate
+     pure $ map (\(name, ty) =>
+       MkCompletionItem (show name) Nothing Nothing
+         (Just (show mod ++ " · " ++ ty)) Nothing Nothing Nothing
+         (Just ("~" ++ show name)) (Just (show name)) (Just (show name))
+         Nothing Nothing Nothing (Just [importEdit header source mod])
+         Nothing Nothing Nothing) (nub matches)) available
+  pure (take 20 candidates)
+
+duplicates : List String -> List Import -> List Import
+duplicates seen [] = []
+duplicates seen (imp :: rest) =
+  if show imp `elem` seen
+     then imp :: duplicates seen rest
+     else duplicates (show imp :: seen) rest
+
+export
+removeDuplicateImports : Ref LSPConf LSPConfiguration =>
+                         Ref Ctxt Defs => Ref ROpts REPLOpts =>
+                         InitializeParams -> CodeActionParams -> Core (List CodeAction)
+removeDuplicateImports conf params = do
+  let kind = SourceOrganizeImport
+  let True = maybe True (\kinds => (kind `elem` kinds) || (Source `elem` kinds))
+                        params.context.only | False => pure []
+  let True = fromMaybe False (conf.capabilities.workspace >>= .workspaceEdit >>= .documentChanges)
+    | False => pure []
+  let uri = params.textDocument.uri
+  Just (version, source) <- gets LSPConf (lookup uri . virtualDocuments) | Nothing => pure []
+  True <- gets LSPConf (contains uri . synchronizedDocuments) | False => pure []
+  Just header <- readImportHeader uri source | Nothing => pure []
+  let edits = mapMaybe (\imp => do
+       fc <- isNonEmptyFC imp.loc
+       guard (startLine fc == endLine fc)
+       line <- head' (drop (cast (startLine fc)) (lines source))
+       guard (trim line == show imp)
+       guard (endLine fc + 1 < cast (length (lines source)) || isSuffixOf "\n" source)
+       let pos = MkPosition (startLine fc) 0
+       let next = MkPosition (endLine fc + 1) 0
+       pure (make (MkTextEdit (MkRange pos next) ""))) (duplicates [] header.imports)
+  if null edits then pure [] else do
+    let document = MkOptionalVersionedTextDocumentIdentifier uri (Just version)
+    let changed = MkTextDocumentEdit document edits
+    pure [MkCodeAction
+      { title = "Remove duplicate imports"
+      , kind = Just kind
+      , diagnostics = Nothing
+      , isPreferred = Nothing
+      , disabled = Nothing
+      , edit = Just (MkWorkspaceEdit Nothing (Just [make changed]) Nothing)
+      , command = Nothing
+      , data_ = Nothing
+      }]
