@@ -65,6 +65,7 @@ def check(server, root):
         "\nuseGlobal : Nat\nuseGlobal = Client.tally 0\n"
         "\nuseExternal : Nat\nuseExternal = Library.tally\n"
         "\nuseLocal : Nat\nuseLocal = let tally = 7 in tally\n"
+        "\nannotated : (amount : Nat) -> Nat\nannotated amount = amount\n"
     )
     client.write_text(text)
     (root / "sample.ipkg").write_text("package sample\nmodules = Client, Library\n")
@@ -109,6 +110,12 @@ def check(server, root):
             params["newName"] = new_name
         send(server, f"textDocument/{kind}", params, request_id)
         return receive(server, request_id)
+
+    annotation = next(i for i, row in enumerate(text.splitlines()) if row.startswith("annotated :"))
+    nat_col = text.splitlines()[annotation].index("Nat") + 1
+    for action in ("definition", "declaration"):
+        target = request(action, annotation, nat_col)
+        assert target and target["uri"].endswith("/Prelude/Types.idr"), target
 
     assert request("documentLink", 0, 0) is None
 
