@@ -107,6 +107,10 @@ def check(server, root):
         "uri": uri, "languageId": "idris2", "version": version, "text": path.read_text(),
     }})
     assert format_request(target=(root / "missing.idr").as_uri()) is None
+    comments = ("module Main\n-- heading\nvalue : Nat\nvalue = 1\n\n\n"
+                "||| A documented number\n\nanswer : Nat\nanswer = 2 -- inline\n"
+                "{- block\n   comment -}\n\npair : (Nat,Nat)\npair = (3,4)\n")
+    full(comments, comments.replace("(Nat,Nat)", "(Nat, Nat)").replace("(3,4)", "(3, 4)"))
     full("module Main", "module Main\n")
     full("module Main\n\npair : (Nat,Nat)\npair = (1,2)",
          "module Main\n\npair : (Nat, Nat)\npair = (1, 2)\n")

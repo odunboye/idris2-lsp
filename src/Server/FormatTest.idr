@@ -449,18 +449,18 @@ main = do
     "main : IO ()\nmain = pure ()\n\n  where\n    helper : Nat\n    helper = 0\n"
     (fmt "main : IO ()\nmain = pure ()\n  where\n    helper : Nat\n\n    helper = 0\n")
 
-  section "Doc comment attachment"
-  check "removes blank between doc comment and sig"
-    "||| A number\nfoo : Nat\nfoo = 42\n"
+  section "Doc comment spacing"
+  check "preserves blank between doc comment and signature"
+    "||| A number\n\nfoo : Nat\nfoo = 42\n"
     (fmt "||| A number\n\nfoo : Nat\nfoo = 42\n")
-  check "removes blank between doc comment and def"
-    "||| A number\nfoo : Nat\nfoo = 42\n"
+  check "normalizes the declaration below without moving the comment"
+    "||| A number\n\nfoo : Nat\nfoo = 42\n"
     (fmt "||| A number\n\nfoo : Nat\n\nfoo = 42\n")
-  check "removes blank between consecutive doc comments"
-    "||| Line one\n||| Line two\nfoo : Nat\n"
+  check "preserves blank between consecutive doc comments"
+    "||| Line one\n\n||| Line two\n\nfoo : Nat\n"
     (fmt "||| Line one\n\n||| Line two\n\nfoo : Nat\n")
-  check "adds blank before doc comment when needed"
-    "bar = 0\n\n||| A number\nfoo : Nat\n"
+  check "keeps a doc comment directly after code"
+    "bar = 0\n||| A number\nfoo : Nat\n"
     (fmt "bar = 0\n||| A number\nfoo : Nat\n")
   check "preserves already-attached doc comment"
     "||| A number\nfoo : Nat\nfoo = 42\n"

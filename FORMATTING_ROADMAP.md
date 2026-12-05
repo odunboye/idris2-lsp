@@ -22,7 +22,7 @@
 - [x] Blank line after `module` declaration
 - [x] Import block: sorting + deduplication + blank after block
 - [x] Type signature + definition cohesion (no blank between them)
-- [x] Doc comment (`|||`) attachment to following declaration
+- [x] Preserve the existing blank lines before and after comments
 - [x] Blank line between top-level definitions
 - [x] Case arm `=>` alignment within a case block
 - [x] Definition `=` alignment across function clause groups

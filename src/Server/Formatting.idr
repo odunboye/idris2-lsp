@@ -1034,14 +1034,24 @@ transformLine True  ops opts s =
                operators = operatorSpace (standardOps ++ ops) braces
             in pack (removeTrailingComma operators)
 
-protectedLines : String -> Maybe (SortedSet Int)
-protectedLines src = case IdrisLexer.lex (concatMap lexerLine (sourceLines src)) of
-  Left _ => Nothing
-  Right (comments, tokens) => collect [] (foldl addBounds empty (map bounds comments)) tokens
+sourceTokens : String -> Either (StopReason, Int, Int, String)
+                       (List (WithBounds ()), List (WithBounds Token))
+sourceTokens src = IdrisLexer.lex (concatMap lexerLine (sourceLines src))
   where
     lexerLine : (String, String) -> String
     lexerLine (text, ending) = if ending == "" then text else text ++ "\n"
 
+lexicalProtection : String -> Maybe (SortedSet Int, SortedSet Int)
+lexicalProtection src = case sourceTokens src of
+  Left _ => Nothing
+  Right (comments, tokens) => do
+    let docs = mapMaybe (\tok => case tok.val of
+                   DocComment _ => Just tok.bounds
+                   _ => Nothing) tokens
+    let commentLines = foldl addBounds empty (map bounds comments ++ docs)
+    protected <- collect [] commentLines tokens
+    pure (protected, commentLines)
+  where
     addBounds : SortedSet Int -> Bounds -> SortedSet Int
     addBounds acc b = foldl (flip insert) acc [b.startLine .. b.endLine]
 
@@ -1054,10 +1064,37 @@ protectedLines src = case IdrisLexer.lex (concatMap lexerLine (sourceLines src))
         [] => Nothing
         start :: rest => collect rest (addBounds acc (union start tok.bounds)) toks
       CharLit _ => collect stack (addBounds acc tok.bounds) toks
-      DocComment _ => collect stack (addBounds acc tok.bounds) toks
       CGDirective _ => collect stack (addBounds acc tok.bounds) toks
       Unrecognised _ => Nothing
       _ => collect stack acc toks
+
+protectedLines : String -> Maybe (SortedSet Int)
+protectedLines = map fst . lexicalProtection
+
+-- Comments divide structural formatting into runs. Keep the exact number
+-- of separator lines at each boundary, including when coding starts directly
+-- after a comment. Lexical bounds keep comment-like text in strings out.
+normalizeAroundComments : Bool -> Bool -> SortedSet Int -> List String -> List String
+normalizeAroundComments structural alignment comments rows =
+  go False [] (zip [0 .. cast (length rows)] rows)
+  where
+    splitEdge : Bool -> List String -> (List String, List String)
+    splitEdge True rows = Data.List.span ((== "") . trim) rows
+    splitEdge False rows = ([], rows)
+
+    formatRun : Bool -> Bool -> List String -> List String
+    formatRun afterComment beforeComment rows =
+      let (leading, rest) = splitEdge afterComment rows
+          (trailing, middle) = splitEdge beforeComment (reverse rest)
+          formatted = normalizeStructure structural alignment (reverse middle)
+       in leading ++ dropWhileEnd ((== "") . trim) formatted ++ reverse trailing
+
+    go : Bool -> List String -> List (Int, String) -> List String
+    go afterComment run [] = formatRun afterComment False (reverse run)
+    go afterComment run ((line, row) :: rest) =
+      if contains line comments
+        then formatRun afterComment True (reverse run) ++ (row :: go True [] rest)
+        else go afterComment (row :: run) rest
 
 protectedText : SortedSet Int -> List (String, String) -> List String
 protectedText protected ls =
@@ -1094,9 +1131,9 @@ export
 formatIdrisSource : (doPerLine : Bool) -> (doStructural : Bool) -> (doAlignment : Bool)
                  -> List (List Char) -> FormattingOptions -> String -> (literate : Bool) -> String
 formatIdrisSource perLine structural alignment ops opts src literate =
-  if literate then src else case protectedLines src of
+  if literate then src else case lexicalProtection src of
     Nothing => src
-    Just protected =>
+    Just (protected, comments) =>
       let ls = sourceLines src
           endings = filter (/= "") (map snd ls)
           eol = fromMaybe "\n" (head' endings)
@@ -1105,7 +1142,7 @@ formatIdrisSource perLine structural alignment ops opts src literate =
                          [0 .. cast (length ls)] ls
           lineResult = concatMap (uncurry (++)) transformed
           body = dropWhileEnd ((== "") . fst) transformed
-          structured = normalizeStructure structural alignment (map fst body)
+          structured = normalizeAroundComments structural alignment comments (map fst body)
           candidate = if all (== eol) endings && (structural || alignment)
                         then concat (intersperse eol (dropWhileEnd ((== "") . trim) structured)) ++
                              concat (reverse (trailingEndings transformed))
