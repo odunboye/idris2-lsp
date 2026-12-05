@@ -157,6 +157,12 @@ def check(server, root):
             else:
                 assert target and target["uri"].endswith(source_file), (type_name, action, target)
 
+    send(server, "textDocument/foldingRange", {"textDocument": {"uri": uri}}, request_id + 1)
+    request_id += 1
+    folds = receive(server, request_id)
+    assert any(f["startLine"] == 8 and f["endLine"] == 9 for f in folds), folds
+    assert all(text.splitlines()[f["endLine"]].strip() for f in folds), folds
+
     assert request("documentLink", 0, 0) is None
 
     # Idris stores both shadowing binders under the same internal name.

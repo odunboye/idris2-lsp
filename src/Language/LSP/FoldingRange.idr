@@ -65,6 +65,13 @@ gapFill lastLine pairs =
        if snd p <= fst p then (fst p, nextSl - 1) else p)
      sorted nextStarts
 
+-- Leave the blank lines between declarations visible when a fold closes.
+trimFoldEnd : List String -> (Int, Int) -> (Int, Int)
+trimFoldEnd source (sl, el) =
+  let body = take (cast (el - sl + 1)) (drop (cast sl) source)
+      trailing = length (takeWhile ((== "") . trim) (reverse body))
+   in (sl, el - cast trailing)
+
 -- Find the line range of the contiguous import block.
 importBlockRange : String -> Maybe FoldingRange
 importBlockRange src = go 0 Nothing Nothing (lines src)
@@ -105,7 +112,7 @@ foldingRanges params = do
   let src       = meta.sourceIdent
   let allNames  = NameMap.keys $ namesResolvedAs defs.gamma
   rawRanges <- map catMaybes $ traverse (nameRawRange src srcLines) allNames
-  let filled    = gapFill lastLine rawRanges
+  let filled    = map (trimFoldEnd srcLines) (gapFill lastLine rawRanges)
   let defRanges = mapMaybe (\(sl, el) =>
         if el > sl then Just $ MkFoldingRange sl Nothing el Nothing Nothing
                    else Nothing)
