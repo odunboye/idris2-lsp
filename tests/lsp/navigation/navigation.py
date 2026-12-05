@@ -85,6 +85,15 @@ def check(server, root):
         "readChoice Other = 0\n"
         "choice : Simple\n"
         "choice = Choice 3\n"
+        "\nrecord Config where\n"
+        "  constructor MkConfig\n"
+        "  debug : Bool\n"
+        "\nconfig : Config\n"
+        "config = MkConfig True\n"
+        "useConfig : (settings : Config) -> Bool\n"
+        "useConfig settings = settings.debug\n"
+        "\ndata ForConfig : Config -> Type where\n"
+        "  IsDebug : ForConfig (MkConfig True)\n"
         "\npublic export\ndata SharedType = SharedValue\n"
     )
     client.write_text(text)
@@ -217,6 +226,22 @@ def check(server, root):
         assert sorted(edit["changes"][uri], key=lambda e: e["range"]["start"]["line"]) == [
             {"newText": "DebugValid", "range": location(client, l, c, 9)["range"]}
             for l, c in datatype_uses
+        ]
+
+    record_uses = [
+        (find_line("record Config"), len("record ")),
+        (find_line("config : Config"), len("config : ")),
+        (find_line("useConfig : "), len("useConfig : (settings : ")),
+        (find_line("data ForConfig : "), len("data ForConfig : ")),
+    ]
+    for line, column in record_uses:
+        prepared = request("prepareRename", line, column)
+        assert prepared and prepared["placeholder"] == "Config", prepared
+        edit = request("rename", line, column, "ServerConfig")
+        assert edit, (line, column)
+        assert sorted(edit["changes"][uri], key=lambda e: e["range"]["start"]["line"]) == [
+            {"newText": "ServerConfig", "range": location(client, row, col, len("Config"))["range"]}
+            for row, col in record_uses
         ]
 
     for old, new, prefixes in (

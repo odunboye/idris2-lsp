@@ -114,21 +114,25 @@ globalToken tok =
        in Just (word, (start tok, end tok), (wordStart, end tok))
     _ => Nothing
 
-dataHeaders : List (WithBounds Token) -> List (String, TokenSpan)
-dataHeaders (kw :: name :: rest) =
+typeHeaders : List (WithBounds Token) -> List (String, TokenSpan)
+typeHeaders (kw :: name :: rest) =
   case (kw.val, name.val) of
-    (Keyword "data", Ident word) => (word, (start name, end name)) :: dataHeaders rest
-    _ => dataHeaders (name :: rest)
-dataHeaders _ = []
+    (Keyword kind, Ident word) =>
+      if kind == "data" || kind == "record"
+        then (word, (start name, end name)) :: typeHeaders rest
+        else typeHeaders (name :: rest)
+    _ => typeHeaders (name :: rest)
+typeHeaders _ = []
 
--- Datatypes and their constructors store declaration bounds in the context.
+-- Datatypes, records, and their constructors store declaration bounds in the context.
 -- A datatype span covers its body, while a constructor span starts at its
 -- declaration and can also cover its argument or result types.
 dataDeclaration : OriginDesc -> List (String, TokenSpan) ->
                   List (String, TokenSpan, TokenSpan) ->
                   (Name, Int, GlobalDef) -> Maybe (TokenSpan, Name)
 dataDeclaration originFile headers identifiers (name, _, def) = do
-  loc <- isConcreteFC def.location
+  -- The compiler lowers records to data with a virtual source span.
+  loc <- isNonEmptyFC def.location
   guard (origin loc == originFile)
   NS _ (UN (Basic root)) <- pure name | _ => Nothing
   let inside : TokenSpan -> Bool
@@ -150,6 +154,22 @@ clauseHead term = case getFn term of
   Ref loc _ name => Just (name, loc)
   _ => Nothing
 
+-- A Pi binder can overwrite a reference at the span of its annotation.
+-- Only recover an identity when the typed annotation is an exact reference.
+annotationReference : Ref Ctxt Defs => Ref MD Metadata =>
+                      String -> (NonEmptyFC, Name) -> Core (NonEmptyFC, Name)
+annotationReference word entry@(bounds, name) = do
+  meta <- get MD
+  if dropNS name == UN (Basic word) || not (entry `elem` meta.bindingLocs)
+    then pure entry
+    else do
+      typed <- findTypeAt (\loc, (n, _, _) => loc == bounds && n == name)
+      case typed of
+        Just (_, _, Ref _ _ ref) => do
+          full <- getFullName ref
+          pure (if dropNS full == UN (Basic word) then (bounds, full) else entry)
+        _ => pure entry
+
 -- Only private declarations can be renamed with metadata from a single
 -- document. Workspace text search cannot establish cross-file name identity.
 globalRenameTarget : Ref Ctxt Defs => Ref MD Metadata => Ref ROpts REPLOpts =>
@@ -169,14 +189,20 @@ globalRenameTarget (MkPosition line col) = do
     | Nothing => pure Nothing
   let inFile : NonEmptyFC -> Bool
       inFile = (== meta.sourceIdent) . origin
-  let entries : List (NonEmptyFC, Name) = filter (inFile . fst) (toList meta.nameLocMap ++ meta.bindingLocs)
+  let matching = filter (\(spelling, _, _) => spelling == word) identifiers
+  let atMatch : NonEmptyFC -> Bool
+      atMatch loc =
+        let span = (startPos loc, endPos loc) in
+        inFile loc && any (\(_, token, short) => span == token || span == short) matching
+  entries : List (NonEmptyFC, Name) <- traverse (annotationReference word) $
+    filter (atMatch . fst) (toList meta.nameLocMap ++ meta.bindingLocs)
   let heads = mapMaybe (\(loc, _, term) => do
        guard (inFile loc)
        (name, nameFC) <- clauseHead term
        pure (name, isNonEmptyFC nameFC, startPos loc)) meta.lhsApps
   defs <- get Ctxt
   definitions <- lookupCtxtName (UN (Basic word)) defs.gamma
-  let dataDecls = mapMaybe (dataDeclaration meta.sourceIdent (dataHeaders tokens) identifiers) definitions
+  let dataDecls = mapMaybe (dataDeclaration meta.sourceIdent (typeHeaders tokens) identifiers) definitions
   let namesAt : TokenSpan -> TokenSpan -> List Name
       namesAt token short =
         let locations : List Name = mapMaybe (\(loc, name) =>
@@ -198,7 +224,7 @@ globalRenameTarget (MkPosition line col) = do
   Private <- pure (collapseDefault definition.visibility) | _ => pure Nothing
   pure $ do
     let candidates = map (\(_, span, edit) => (edit, namesAt span edit)) $
-                       filter (\(name, _, _) => name == word) identifiers
+                       matching
     guard (all (\(_, names) => not (null names) &&
                   (not (target `elem` names) || names == [target])) candidates)
     selection <- toClientRange fileLines (meta.sourceIdent, fst suffix, snd suffix)
