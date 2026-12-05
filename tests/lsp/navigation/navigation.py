@@ -76,7 +76,15 @@ def check(server, root):
         "  Enabled : DebgValid True\n"
         "  Disabled : DebgValid False\n"
         "\ndebugState : Client.DebgValid True\n"
-        "debugState = Enabled -- DebgValid\n"
+        "debugState = Client.Enabled -- DebgValid Enabled\n"
+        "\nisDebugEnabled : DebgValid True -> Bool\n"
+        "isDebugEnabled Enabled = True\n"
+        "\ndata Simple = Choice Nat | Other\n"
+        "readChoice : Simple -> Nat\n"
+        "readChoice (Choice payload) = payload\n"
+        "readChoice Other = 0\n"
+        "choice : Simple\n"
+        "choice = Choice 3\n"
         "\npublic export\ndata SharedType = SharedValue\n"
     )
     client.write_text(text)
@@ -197,6 +205,7 @@ def check(server, root):
         (find_line("  Enabled : "), len("  Enabled : ")),
         (find_line("  Disabled : "), len("  Disabled : ")),
         (find_line("debugState : "), len("debugState : Client.")),
+        (find_line("isDebugEnabled : "), len("isDebugEnabled : ")),
     ]
     assert request("prepareRename", find_line("data SharedType"), len("data S")) is None
     assert request("rename", datatype_uses[0][0], datatype_uses[0][1], "debugValid") is None
@@ -209,6 +218,25 @@ def check(server, root):
             {"newText": "DebugValid", "range": location(client, l, c, 9)["range"]}
             for l, c in datatype_uses
         ]
+
+    for old, new, prefixes in (
+        ("Enabled", "DebugEnabled", ("  ", "debugState = Client.", "isDebugEnabled ")),
+        ("Choice", "Chosen", ("data Simple = ", "readChoice (", "choice = ")),
+    ):
+        occurrences = [
+            (find_line(prefix + old), len(prefix)) for prefix in prefixes
+        ]
+        for line, column in occurrences:
+            result = request("prepareRename", line, column)
+            assert result and result["placeholder"] == old, result
+            edit = request("rename", line, column, new)
+            assert edit, (old, line, column)
+            actual = sorted(edit["changes"][uri], key=lambda e: e["range"]["start"]["line"])
+            assert actual == [
+                {"newText": new, "range": location(client, row, col, len(old))["range"]}
+                for row, col in occurrences
+            ], actual
+    assert request("prepareRename", find_line("data SharedType"), len("data SharedType = S")) is None
 
     send(server, "textDocument/didChange", {
         "textDocument": {"uri": uri, "version": 2},

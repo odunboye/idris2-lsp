@@ -121,19 +121,28 @@ dataHeaders (kw :: name :: rest) =
     _ => dataHeaders (name :: rest)
 dataHeaders _ = []
 
--- A datatype header is stored on its context definition, rather than in
--- the metadata table of function signatures.
+-- Datatypes and their constructors store declaration bounds in the context.
+-- A datatype span covers its body, while a constructor span starts at its
+-- declaration and can also cover its argument or result types.
 dataDeclaration : OriginDesc -> List (String, TokenSpan) ->
+                  List (String, TokenSpan, TokenSpan) ->
                   (Name, Int, GlobalDef) -> Maybe (TokenSpan, Name)
-dataDeclaration originFile headers (name, _, def) = do
-  TCon {} <- pure def.definition | _ => Nothing
+dataDeclaration originFile headers identifiers (name, _, def) = do
   loc <- isConcreteFC def.location
   guard (origin loc == originFile)
   NS _ (UN (Basic root)) <- pure name | _ => Nothing
-  [(_, span)] <- pure (filter (\(word, (start, end)) =>
-    word == root && startPos loc <= start && end <= endPos loc) headers)
-    | _ => Nothing
-  pure (span, name)
+  let inside : TokenSpan -> Bool
+      inside (start, end) = startPos loc <= start && end <= endPos loc
+  case def.definition of
+    TCon {} => do
+      [(_, span)] <- pure (filter (\(word, span) => word == root && inside span) headers)
+        | _ => Nothing
+      pure (span, name)
+    DCon {} => do
+      (word, span, short) <- find (\(_, span, _) => inside span) identifiers
+      guard (word == root && span == short)
+      pure (span, name)
+    _ => Nothing
 
 clauseHead : Term vars -> Maybe (Name, FC)
 clauseHead (Bind _ _ _ body) = clauseHead body
@@ -167,7 +176,7 @@ globalRenameTarget (MkPosition line col) = do
        pure (name, isNonEmptyFC nameFC, startPos loc)) meta.lhsApps
   defs <- get Ctxt
   definitions <- lookupCtxtName (UN (Basic word)) defs.gamma
-  let dataDecls = mapMaybe (dataDeclaration meta.sourceIdent (dataHeaders tokens)) definitions
+  let dataDecls = mapMaybe (dataDeclaration meta.sourceIdent (dataHeaders tokens) identifiers) definitions
   let namesAt : TokenSpan -> TokenSpan -> List Name
       namesAt token short =
         let locations : List Name = mapMaybe (\(loc, name) =>
