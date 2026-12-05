@@ -71,6 +71,14 @@ def check(server, root):
         "\nmessage : (textValue : String) -> String\nmessage textValue = textValue\n"
         "\nnumber : (numericValue : Int) -> Int\nnumber numericValue = numericValue\n"
     )
+    text += (
+        "\ndata DebgValid : Bool -> Type where\n"
+        "  Enabled : DebgValid True\n"
+        "  Disabled : DebgValid False\n"
+        "\ndebugState : Client.DebgValid True\n"
+        "debugState = Enabled -- DebgValid\n"
+        "\npublic export\ndata SharedType = SharedValue\n"
+    )
     client.write_text(text)
     (root / "sample.ipkg").write_text("package sample\nmodules = Client, Library\n")
 
@@ -183,6 +191,24 @@ def check(server, root):
         {"newText": "newTally", "range": location(client, use, column, 5)["range"]},
     ], actual
 
+
+    datatype_uses = [
+        (find_line("data DebgValid"), len("data ")),
+        (find_line("  Enabled : "), len("  Enabled : ")),
+        (find_line("  Disabled : "), len("  Disabled : ")),
+        (find_line("debugState : "), len("debugState : Client.")),
+    ]
+    assert request("prepareRename", find_line("data SharedType"), len("data S")) is None
+    assert request("rename", datatype_uses[0][0], datatype_uses[0][1], "debugValid") is None
+    for line, column in datatype_uses:
+        result = request("prepareRename", line, column + 1)
+        assert result and result["placeholder"] == "DebgValid", result
+        edit = request("rename", line, column + 1, "DebugValid")
+        assert edit, (line, column)
+        assert sorted(edit["changes"][uri], key=lambda e: e["range"]["start"]["line"]) == [
+            {"newText": "DebugValid", "range": location(client, l, c, 9)["range"]}
+            for l, c in datatype_uses
+        ]
 
     send(server, "textDocument/didChange", {
         "textDocument": {"uri": uri, "version": 2},

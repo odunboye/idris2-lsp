@@ -114,6 +114,27 @@ globalToken tok =
        in Just (word, (start tok, end tok), (wordStart, end tok))
     _ => Nothing
 
+dataHeaders : List (WithBounds Token) -> List (String, TokenSpan)
+dataHeaders (kw :: name :: rest) =
+  case (kw.val, name.val) of
+    (Keyword "data", Ident word) => (word, (start name, end name)) :: dataHeaders rest
+    _ => dataHeaders (name :: rest)
+dataHeaders _ = []
+
+-- A datatype header is stored on its context definition, rather than in
+-- the metadata table of function signatures.
+dataDeclaration : OriginDesc -> List (String, TokenSpan) ->
+                  (Name, Int, GlobalDef) -> Maybe (TokenSpan, Name)
+dataDeclaration originFile headers (name, _, def) = do
+  TCon {} <- pure def.definition | _ => Nothing
+  loc <- isConcreteFC def.location
+  guard (origin loc == originFile)
+  NS _ (UN (Basic root)) <- pure name | _ => Nothing
+  [(_, span)] <- pure (filter (\(word, (start, end)) =>
+    word == root && startPos loc <= start && end <= endPos loc) headers)
+    | _ => Nothing
+  pure (span, name)
+
 clauseHead : Term vars -> Maybe (Name, FC)
 clauseHead (Bind _ _ _ body) = clauseHead body
 clauseHead term = case getFn term of
@@ -144,6 +165,9 @@ globalRenameTarget (MkPosition line col) = do
        guard (inFile loc)
        (name, nameFC) <- clauseHead term
        pure (name, isNonEmptyFC nameFC, startPos loc)) meta.lhsApps
+  defs <- get Ctxt
+  definitions <- lookupCtxtName (UN (Basic word)) defs.gamma
+  let dataDecls = mapMaybe (dataDeclaration meta.sourceIdent (dataHeaders tokens)) definitions
   let namesAt : TokenSpan -> TokenSpan -> List Name
       namesAt token short =
         let locations : List Name = mapMaybe (\(loc, name) =>
@@ -154,12 +178,13 @@ globalRenameTarget (MkPosition line col) = do
               guard (start == fst token || maybe False (\loc => inFile loc &&
                    ((startPos loc, endPos loc) == token || (startPos loc, endPos loc) == short)) mloc)
               pure name) heads
-         in nub (locations ++ clauses)
+            declarations = map snd (filter ((== token) . fst) dataDecls)
+         in nub (locations ++ clauses ++ declarations)
   [target@(NS _ (UN (Basic root)))] <- pure (namesAt selected suffix) | _ => pure Nothing
-  True <- pure (root == word && any (\(loc, name, envSize, _) =>
-                                      inFile loc && name == target && envSize == 0) meta.tydecls)
+  True <- pure (root == word && (any (\(loc, name, envSize, _) =>
+                                      inFile loc && name == target && envSize == 0) meta.tydecls
+                                   || any ((== target) . snd) dataDecls))
     | False => pure Nothing
-  defs <- get Ctxt
   Just definition <- lookupCtxtExact target defs.gamma | Nothing => pure Nothing
   Private <- pure (collapseDefault definition.visibility) | _ => pure Nothing
   pure $ do
@@ -178,11 +203,11 @@ renameTarget pos = do
   local <- localRenameTarget pos
   maybe (globalRenameTarget pos) (pure . Just) local
 
-validNewName : String -> Bool
-validNewName name = case (unpack name, lex name) of
-  (first :: _, Right ([], [token, _])) =>
+validNewName : String -> String -> Bool
+validNewName old name = case (unpack old, unpack name, lex name) of
+  (oldFirst :: _, first :: _, Right ([], [token, _])) =>
     case token.val of
-      Ident word => word == name && isLower first
+      Ident word => word == name && (if isUpper oldFirst then isUpper first else isLower first)
       _ => False
   _ => False
 
@@ -200,7 +225,7 @@ rename params = do
   Just (word, _, ranges, identifiers) <- renameTarget params.position
     | Nothing => pure Nothing
   let name = params.newName
-  if name == word || not (validNewName name) || (name `elem` identifiers)
+  if name == word || not (validNewName word name) || (name `elem` identifiers)
     then pure Nothing
     else do
       defs <- get Ctxt
